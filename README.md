@@ -12,6 +12,12 @@ Built with Next.js, React Three Fiber and Three.js. AI runs through a local
 [Ollama](https://ollama.com) instance, with a built-in offline interpreter as fallback —
 the app is fully usable without any model at all.
 
+<p align="center">
+  <img src="docs/media/demo.webp" width="720" alt="Atlas 3D walkthrough: start a blank world, orbit the generated city and regenerate it with a new seed" />
+  <br/>
+  <sub>Recorded from the <a href="https://atlas-3-d.vercel.app/">live demo</a>: start a blank world, orbit the generated city, regenerate it with a new seed.</sub>
+</p>
+
 ---
 
 ## Table of contents
