@@ -2,25 +2,9 @@
 
 **Turn any map into a place you can walk through.**
 
-<p align="center">
-  <a href="https://atlas-3-d.vercel.app/intro.mp4">
-    <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/intro.webp" />
-      <source type="image/avif" srcset="docs/media/intro.avif" />
-      <img src="docs/media/intro.webp" width="860" alt="A 31-second film: a search for Lower Manhattan becomes a street map, the map rises into a 3D city, the studio turns it from day to night, and the camera flies into a medieval town and walks down its street" />
-    </picture>
-  </a>
-  <br/>
-  <sub>Every place in this film is drawn by the app's own renderer.</sub>
-</p>
-
 <div align="center">
-<details>
-  <summary><b>Watch it with sound</b></summary>
-  <br/>
   <video src="https://github.com/user-attachments/assets/6d5cfd54-1966-40c5-af5c-95f8585edf30" controls width="860"></video>
-  <sub>Press play, then click the speaker. GitHub starts every video muted.</sub>
-</details>
+  <p><sub>Press play, then click the speaker. GitHub starts every video muted.</sub></p>
 </div>
 
 Atlas 3D is a studio that runs in your browser. Search for a real neighbourhood and it
