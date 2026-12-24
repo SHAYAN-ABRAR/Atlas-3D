@@ -11,8 +11,17 @@
     </picture>
   </a>
   <br/>
-  <sub>Every place in this film is drawn by the app's own renderer. <a href="https://atlas-3-d.vercel.app/intro.mp4">Watch it with sound</a>.</sub>
+  <sub>Every place in this film is drawn by the app's own renderer.</sub>
 </p>
+
+<div align="center">
+<details>
+  <summary><b>Watch it with sound</b></summary>
+  <br/>
+  <video src="https://github.com/user-attachments/assets/6d5cfd54-1966-40c5-af5c-95f8585edf30" controls width="860"></video>
+  <sub>Press play, then click the speaker. GitHub starts every video muted.</sub>
+</details>
+</div>
 
 Atlas 3D is a studio that runs in your browser. Search for a real neighbourhood and it
 raises the streets, buildings and hills to scale from open map data. Or bring a map of your
