@@ -4,6 +4,15 @@ import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { downloadBlob } from '@/lib/utils';
 
+/** Attributes only this app's shaders read. Other programs would carry them as dead weight. */
+const PRIVATE_ATTRIBUTES = ['aGrow', 'aSurface', 'aLane', 'aSway', 'aRock'];
+
+function shareable(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+  const copy = geometry.clone();
+  PRIVATE_ATTRIBUTES.forEach((name) => copy.deleteAttribute(name));
+  return copy;
+}
+
 /**
  * Bakes the live scene (which uses instancing) into plain meshes so any
  * exporter / external viewer can consume the result.
@@ -36,9 +45,10 @@ export function bakeWorldGroup(root: THREE.Object3D): THREE.Group {
       const pieces: THREE.BufferGeometry[] = [];
       const tmp = new THREE.Matrix4();
       const tint = new THREE.Color();
+      const source = shareable(im.geometry);
       for (let i = 0; i < im.count; i++) {
         im.getMatrixAt(i, tmp);
-        let g = im.geometry.clone();
+        let g = source.clone();
         if (im.instanceColor && Array.isArray(mesh.material) && g.index) {
           const indexed = g;
           g = indexed.toNonIndexed();
@@ -75,6 +85,7 @@ export function bakeWorldGroup(root: THREE.Object3D): THREE.Group {
         }
         pieces.push(g);
       }
+      source.dispose();
       if (pieces.length === 0) return;
       const merged = mergeGeometries(pieces, false);
       // mergeGeometries discards source groups unless rebuilt explicitly.
@@ -93,7 +104,7 @@ export function bakeWorldGroup(root: THREE.Object3D): THREE.Group {
       out.name = im.name || 'instanced';
       baked.add(out);
     } else {
-      const g = mesh.geometry.clone();
+      const g = shareable(mesh.geometry);
       g.applyMatrix4(mesh.matrixWorld);
       const out = new THREE.Mesh(g, cloneMaterials());
       out.name = mesh.name || 'mesh';

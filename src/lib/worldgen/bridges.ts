@@ -16,13 +16,13 @@
 export function straightenWaterSpans(
   samples: [number, number][],
   heightAt: (x: number, z: number) => number,
-  waterLevel: number,
+  waterLevel: number | ((x: number, z: number) => number),
   freeboard: number,
 ): (number | null)[] {
   const n = samples.length;
   const deck: (number | null)[] = new Array(n).fill(null);
-  const floor = waterLevel + freeboard;
-  const wet = samples.map(([x, z]) => heightAt(x, z) < waterLevel - 0.2);
+  const levelAt = typeof waterLevel === 'number' ? () => waterLevel : waterLevel;
+  const wet = samples.map(([x, z]) => heightAt(x, z) < levelAt(x, z) - 0.2);
   let i = 0;
   while (i < n) {
     if (!wet[i]) {
@@ -31,6 +31,10 @@ export function straightenWaterSpans(
     }
     let j = i;
     while (j < n && wet[j]) j++;
+    // Clear the highest water under the span.
+    let floor = -Infinity;
+    for (let k = i; k < j; k++)
+      floor = Math.max(floor, levelAt(samples[k][0], samples[k][1]) + freeboard);
     // Anchors: the dry sample on each side — or the polyline's own endpoint
     // when the span reaches it (a ribbon ending at a mid-water junction).
     // That endpoint is pinned by the road network, so it anchors the chord

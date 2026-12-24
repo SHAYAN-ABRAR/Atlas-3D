@@ -53,12 +53,14 @@ export function roundRoadBends(pts: Point[], radius: number): Point[] {
   return out.filter((p, i) => i === 0 || distance(p, out[i - 1]) > EPS);
 }
 
-/** Build a planar street graph before smoothing; every junction uses one exact anchor. */
-export function buildJunctionNetwork(raw: RoadPolyline[]): {
+interface Network {
   ribbons: RoadPolyline[];
   junctions: RoadJunction[];
-} {
-  const lines = raw
+}
+type Cut = { at: number; node: number };
+
+const cleanLines = (raw: RoadPolyline[]) =>
+  raw
     .map((road) => ({
       ...road,
       pts: road.pts
@@ -67,6 +69,13 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
         .map((p): Point => [...p]),
     }))
     .filter((road) => road.pts.length > 1 && road.width > 0 && Number.isFinite(road.width));
+
+/**
+ * Build a planar street graph before smoothing; every junction uses one exact
+ * anchor. `corner` is the curb radius to leave room for where streets meet.
+ */
+export function buildJunctionNetwork(raw: RoadPolyline[], corner?: number): Network {
+  const lines = cleanLines(raw);
   const nodes: Point[] = [];
   const parents: number[] = [];
   const canonical = (node: number): number => {
@@ -80,7 +89,6 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
     parents.push(nodes.length - 1);
     return nodes.length - 1;
   };
-  type Cut = { at: number; node: number };
   type Segment = { line: number; index: number; a: Point; b: Point; at: number; length: number };
   const segments: Segment[] = [];
   const lengths = lines.map((line, li) => {
@@ -163,6 +171,114 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
     }
   }
 
+  return assemble(lines, lengths, cuts, nodes, canonical, corner);
+}
+
+/**
+ * Street graph for real maps, where streets that meet share a point. Streets
+ * that merely cross pass over or under each other, so they get no junction.
+ */
+export function buildSharedNodeNetwork(raw: RoadPolyline[], corner?: number): Network {
+  const key = (p: Point) => `${p[0].toFixed(2)},${p[1].toFixed(2)}`;
+  const usage = (lines: RoadPolyline[]) => {
+    const count = new Map<string, number>();
+    for (const line of lines)
+      for (const p of line.pts) count.set(key(p), (count.get(key(p)) ?? 0) + 1);
+    return count;
+  };
+  const paths = cleanLines(raw.filter((road) => road.foot));
+  const lines = joinChains(cleanLines(raw.filter((road) => !road.foot)), key, usage);
+  const shared = usage(lines);
+  const nodes: Point[] = [];
+  const index = new Map<string, number>();
+  const nodeAt = (p: Point) => {
+    let i = index.get(key(p));
+    if (i === undefined) {
+      i = nodes.push([...p]) - 1;
+      index.set(key(p), i);
+    }
+    return i;
+  };
+  const lengths: number[][] = [];
+  const cuts = lines.map((line, li) => {
+    const cumulative = [0];
+    for (let i = 1; i < line.pts.length; i++)
+      cumulative.push(cumulative[i - 1] + distance(line.pts[i - 1], line.pts[i]));
+    lengths[li] = cumulative;
+    return line.pts.flatMap((p, i): Cut[] =>
+      i === 0 || i === line.pts.length - 1 || shared.get(key(p))! > 1
+        ? [{ at: cumulative[i], node: nodeAt(p) }]
+        : [],
+    );
+  });
+  const network = assemble(lines, lengths, cuts, nodes, (node) => node, corner);
+  // Footpaths run up to the street and stop; they need no paved junction.
+  return { ...network, ribbons: network.ribbons.concat(paths) };
+}
+
+/** Maps split a street wherever any detail changes. Rejoin pieces that look the same. */
+function joinChains(
+  lines: RoadPolyline[],
+  key: (p: Point) => string,
+  usage: (lines: RoadPolyline[]) => Map<string, number>,
+): RoadPolyline[] {
+  const count = usage(lines);
+  const ends = new Map<string, Set<number>>();
+  const touch = (p: Point, li: number) => {
+    const set = ends.get(key(p));
+    if (set) set.add(li);
+    else ends.set(key(p), new Set([li]));
+  };
+  lines.forEach((line, li) => {
+    touch(line.pts[0], li);
+    touch(line.pts.at(-1)!, li);
+  });
+  const gone = new Set<number>();
+  const alike = (a: RoadPolyline, b: RoadPolyline) =>
+    Math.abs(a.width - b.width) < 0.8 &&
+    a.lanes === b.lanes &&
+    !a.oneway === !b.oneway &&
+    a.deck === b.deck &&
+    a.walk === b.walk;
+  for (let li = 0; li < lines.length; li++) {
+    if (gone.has(li)) continue;
+    for (const atTail of [true, false]) {
+      for (;;) {
+        const line = lines[li];
+        const joint = atTail ? line.pts.at(-1)! : line.pts[0];
+        const set = ends.get(key(joint));
+        if (count.get(key(joint)) !== 2 || set?.size !== 2) break;
+        const other = Array.from(set).find((i) => i !== li)!;
+        const next = lines[other];
+        if (!alike(line, next)) break;
+        const headFirst = key(next.pts[0]) === key(joint);
+        // One-way streets only join nose to tail.
+        if (line.oneway && headFirst !== atTail) break;
+        const pts = headFirst === atTail ? next.pts : [...next.pts].reverse();
+        lines[li] = {
+          ...line,
+          pts: atTail ? line.pts.concat(pts.slice(1)) : pts.slice(0, -1).concat(line.pts),
+        };
+        gone.add(other);
+        const far = atTail ? lines[li].pts.at(-1)! : lines[li].pts[0];
+        ends.get(key(far))?.delete(other);
+        touch(far, li);
+        ends.delete(key(joint));
+      }
+    }
+  }
+  return lines.filter((_, li) => !gone.has(li));
+}
+
+/** Cuts streets at their nodes, trims them back and paves the junctions between. */
+function assemble(
+  lines: RoadPolyline[],
+  lengths: number[][],
+  cuts: Cut[][],
+  nodes: Point[],
+  canonical: (node: number) => number,
+  corner?: number,
+): Network {
   const ribbons: RoadPolyline[] = [];
   const ends: [number, number][] = [];
   const seen = new Set<string>();
@@ -188,7 +304,7 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
       const key = [signature(clean), signature([...clean].reverse())].sort()[0];
       if (seen.has(key)) continue;
       seen.add(key);
-      ribbons.push({ width: lines[li].width, pts: clean });
+      ribbons.push({ ...lines[li], pts: clean });
       ends.push([a.node, b.node]);
     }
   }
@@ -217,7 +333,8 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
       const path = arm.head ? road.pts : [...road.pts].reverse();
       let length = 0;
       for (let i = 1; i < path.length; i++) length += distance(path[i - 1], path[i]);
-      const clipped = trim(path, Math.min(widest * 0.65, length * 0.3));
+      const setback = arms.length > 2 && corner ? widest * 0.5 + corner : widest * 0.65;
+      const clipped = trim(path, Math.min(setback, length * 0.3));
       road.pts = arm.head ? clipped : [...clipped].reverse();
       const d = distance(clipped[0], clipped[1]);
       const dx = (clipped[1][0] - clipped[0][0]) / d,
@@ -236,6 +353,7 @@ export function buildJunctionNetwork(raw: RoadPolyline[]): {
         x: ring.reduce((s, p) => s + p[0], 0) / ring.length,
         z: ring.reduce((s, p) => s + p[1], 0) / ring.length,
         ring,
+        arms: arms.map(({ ribbon, head }) => ({ ribbon, head })),
       });
   });
   return { ribbons, junctions };

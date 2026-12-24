@@ -346,13 +346,21 @@ test('mobile vegetation selection is stable, bounded, and does not modify the wo
 test('road normals follow sloping terrain and rainy pavement remains nonmetallic', () => {
   const loader = createLoader({
     react: { useMemo: (fn) => fn(), useEffect: () => {} },
-    './textures': { createRoadTexture: () => new THREE.Texture() },
+    '@react-three/fiber': { useFrame: () => {} },
+    './textures': {
+      SURFACE_METERS: { asphalt: 7, sidewalk: 3.6 },
+      createSurface: () => ({ map: new THREE.Texture(), normal: new THREE.Texture() }),
+      disposeTextures: () => {},
+    },
   });
   const world = structuredClone(DEFAULT_WORLD);
   world.water.enabled = false;
   const gen = {
+    size: 400,
     waterLevel: 0,
     heightAt: (x) => x * 0.2,
+    waterAt: () => 0,
+    roads: [],
     junctions: [],
     roadPolylines: [
       {
@@ -635,4 +643,51 @@ test('orbit mode supports WASD panning after a viewport click', () => {
     globalThis.window = oldWindow;
     globalThis.document = oldDocument;
   }
+});
+
+test('radial and organic towns fill their streets with houses that never overlap', () => {
+  const corners = (b, shrink) => {
+    const [c, s] = [Math.cos(b.rotation), Math.sin(b.rotation)];
+    return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => {
+      const [x, z] = [i * (b.w / 2 - shrink), j * (b.d / 2 - shrink)];
+      return [b.x + x * c + z * s, b.z - x * s + z * c];
+    });
+  };
+  const apart = (p, q) =>
+    [p, q].some((shape) =>
+      [0, 1].some((k) => {
+        const [ax, az] = shape[k];
+        const [bx, bz] = shape[k + 1];
+        const along = (pts) => pts.map(([x, z]) => x * (bz - az) - z * (bx - ax));
+        const [u, v] = [along(p), along(q)];
+        return Math.max(...u) <= Math.min(...v) || Math.max(...v) <= Math.min(...u);
+      }),
+    );
+  for (const layout of ['radial', 'organic'])
+    for (const seed of [1, 7, 42, 2024]) {
+      const { buildings } = generateWorld({ ...DEFAULT_WORLD, seed, city: { ...DEFAULT_WORLD.city, layout } });
+      assert.ok(buildings.length >= 30, `${layout} ${seed}: only ${buildings.length} buildings`);
+      const shapes = buildings.map((b) => corners(b, 0.05));
+      shapes.forEach((p, i) =>
+        shapes.slice(i + 1).forEach((q, k) => assert.ok(apart(p, q), `${layout} ${seed}: ${i} meets ${i + 1 + k}`)),
+      );
+    }
+});
+
+test('a slider drag stays one undo step when another edit lands in the middle of it', () => {
+  const st = useProjectStore.getState();
+  st.newProject('Drag', { seed: 5 });
+  const start = useProjectStore.getState().world.terrain.amplitude;
+  st.beginTransient();
+  st.updateWorld({ terrain: { amplitude: 60 } }, 'Elevation', { commit: false });
+  st.endTransient('Elevation');
+  st.beginTransient(); // the field keeps its focus, so a snapshot waits
+  st.updateWorld({ water: { enabled: false } }, 'Drain water');
+  st.endTransient('Elevation');
+  assert.deepEqual(useProjectStore.getState().past.map((e) => e.label), ['Elevation', 'Drain water']);
+  st.undo();
+  assert.equal(useProjectStore.getState().world.water.enabled, true);
+  assert.equal(useProjectStore.getState().world.terrain.amplitude, 60);
+  st.undo();
+  assert.equal(useProjectStore.getState().world.terrain.amplitude, start);
 });

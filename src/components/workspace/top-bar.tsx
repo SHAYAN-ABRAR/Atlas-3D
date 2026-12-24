@@ -1,277 +1,219 @@
 'use client';
 
 import {
-  Bookmark,
-  Camera,
-  Clapperboard,
-  Command,
   Download,
-  Feather,
-  Focus,
-  Footprints,
-  Grid3x3,
-  Maximize2,
+  Keyboard,
+  MoreHorizontal,
   Moon,
-  Orbit,
+  PanelRight,
   Redo2,
+  Search,
   Settings2,
   Sun,
-  Trash2,
   Undo2,
 } from 'lucide-react';
-import { motion } from 'framer-motion';
 import Link from 'next/link';
 import { useState } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button, IconButton } from '@/components/ui/button';
 import { Logo } from '@/components/ui/logo';
-import { DropdownMenu } from '@/components/ui/menu';
-import { Tooltip } from '@/components/ui/tooltip';
+import { DropdownMenu, type MenuItem } from '@/components/ui/menu';
 import { emit } from '@/lib/bus';
 import { cn, modKey, timeAgo } from '@/lib/utils';
 import { exportProjectFile } from '@/services/share';
 import { useProjectStore } from '@/stores/project-store';
-import { useUIStore, type CameraMode } from '@/stores/ui-store';
-
-const CAMERA_MODES: { mode: CameraMode; label: string; icon: React.ReactNode; key: string }[] = [
-  { mode: 'orbit', label: 'Orbit', icon: <Orbit size={13} />, key: '1' },
-  { mode: 'walk', label: 'Walk', icon: <Footprints size={13} />, key: '2' },
-  { mode: 'fly', label: 'Fly', icon: <Feather size={13} />, key: '3' },
-];
+import { useUIStore } from '@/stores/ui-store';
+import type { Screen } from './workspace';
 
 function ProjectName() {
   const name = useProjectStore((s) => s.name);
   const setName = useProjectStore((s) => s.setName);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(name);
+  const [draft, setDraft] = useState<string | null>(null);
 
-  if (editing) {
+  const commit = () => {
+    if (draft === null) return;
+    const next = draft.trim() || 'Untitled world';
+    if (next !== name) setName(next);
+    setDraft(null);
+  };
+
+  if (draft !== null)
     return (
       <input
         autoFocus
+        aria-label="Project name"
         value={draft}
+        maxLength={80}
+        onFocus={(e) => e.currentTarget.select()}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          setName(draft.trim() || 'Untitled world');
-          setEditing(false);
-        }}
+        onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-          if (e.key === 'Escape') {
-            setDraft(name);
-            setEditing(false);
-          }
+          if (e.key === 'Enter') commit();
+          if (e.key === 'Escape') setDraft(null);
         }}
-        className="h-6 w-44 rounded border border-accent/50 bg-surface px-1.5 text-[13px] text-ink outline-none"
+        className="h-7 w-52 min-w-0 rounded border border-line-strong bg-raised px-1.5 text-sm font-medium text-ink"
       />
     );
-  }
   return (
     <button
-      onClick={() => {
-        setDraft(name);
-        setEditing(true);
-      }}
-      className="max-w-[200px] truncate rounded px-1.5 py-0.5 text-[13px] font-medium text-ink hover:bg-overlay"
+      type="button"
+      onClick={() => setDraft(name)}
       title="Rename project"
+      className="min-w-0 max-w-[220px] truncate rounded border border-transparent px-1.5 py-1 text-sm font-medium text-ink hover:border-line-strong"
     >
       {name}
     </button>
   );
 }
 
-function SaveIndicator() {
+function SaveState() {
   const dirty = useProjectStore((s) => s.dirty);
   const lastSavedAt = useProjectStore((s) => s.lastSavedAt);
   return (
-    <span className="flex items-center gap-1.5 text-2xs text-ink-faint">
-      <span
-        className={cn(
-          'h-1.5 w-1.5 rounded-full transition-colors',
-          dirty ? 'bg-warn' : 'bg-ok',
-        )}
-      />
-      {dirty ? 'Editing…' : lastSavedAt ? `Saved ${timeAgo(lastSavedAt)}` : 'Saved'}
+    <span className="hidden shrink-0 text-xs text-ink-faint md:inline" aria-live="polite">
+      {dirty ? 'Saving…' : lastSavedAt ? `Saved ${timeAgo(lastSavedAt)}` : 'Saved'}
     </span>
   );
 }
 
-export function TopBar() {
-  const ui = useUIStore();
+const exportItems = (): (MenuItem | 'separator')[] => [
+  { label: '3D model for Blender and engines', hint: '.glb', onClick: () => emit('export:gltf') },
+  { label: '3D model, geometry only', hint: '.obj', onClick: () => emit('export:obj') },
+  { label: 'Picture of this view', hint: '.png', onClick: () => emit('viewport:screenshot') },
+  'separator',
+  {
+    label: 'Project to open elsewhere',
+    hint: '.atlas3d',
+    onClick: () => {
+      const store = useProjectStore.getState();
+      const record = store.toRecord(null);
+      if (!record) return;
+      exportProjectFile(record);
+      store.log(
+        'success',
+        'Project exported. Drop the .atlas3d file on Atlas 3D anywhere to open it.',
+      );
+    },
+  },
+];
+
+export function TopBar({ screen }: { screen: Screen }) {
+  const theme = useUIStore((s) => s.theme);
+  const rightOpen = useUIStore((s) => s.rightOpen);
+  const sheet = useUIStore((s) => s.sheet);
+  const { set, toggleTheme, togglePanel, openPanel } = useUIStore.getState();
   const canUndo = useProjectStore((s) => s.past.length > 0);
   const canRedo = useProjectStore((s) => s.future.length > 0);
-  const undo = useProjectStore((s) => s.undo);
-  const redo = useProjectStore((s) => s.redo);
+  const { undo, redo } = useProjectStore.getState();
+  const phone = screen === 'compact';
 
   return (
-    <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-surface px-2">
-      <Link
-        href="/"
-        className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-overlay"
-        aria-label="Back to home"
-      >
-        <Logo size={17} />
-        <span className="text-[13px] font-semibold tracking-tight text-ink">Atlas 3D</span>
-      </Link>
-      <div className="h-4 w-px bg-line" />
-      <ProjectName />
-      <SaveIndicator />
-
-      <div className="flex-1" />
-
-      {/* Camera mode segmented control */}
-      <div className="flex items-center gap-0.5 rounded-md bg-bg p-0.5">
-        {CAMERA_MODES.map(({ mode, label, icon, key }) => (
-          <Tooltip key={mode} label={`${label} mode`} shortcut={key}>
-            <button
-              onClick={() => ui.set({ cameraMode: mode })}
-              aria-pressed={ui.cameraMode === mode}
-              className={cn(
-                'relative flex h-7 items-center gap-1.5 rounded px-2.5 text-xs transition-colors',
-                ui.cameraMode === mode ? 'text-ink' : 'text-ink-faint hover:text-ink-muted',
-              )}
-            >
-              {ui.cameraMode === mode && (
-                <motion.span
-                  layoutId="camera-mode-pill"
-                  className="absolute inset-0 rounded bg-raised shadow-soft"
-                  transition={{ type: 'spring', stiffness: 500, damping: 38 }}
-                />
-              )}
-              <span className="relative z-10 flex items-center gap-1.5">
-                {icon}
-                {label}
-              </span>
-            </button>
-          </Tooltip>
-        ))}
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-surface px-2">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <Link
+          href="/"
+          aria-label="Atlas 3D home"
+          className="flex shrink-0 items-center gap-2 rounded px-1.5 py-1.5 hover:bg-overlay"
+        >
+          <Logo size={20} />
+        </Link>
+        <ProjectName />
+        <SaveState />
       </div>
 
-      <div className="h-4 w-px bg-line" />
-
-      <Tooltip label="Toggle grid" shortcut="G">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-pressed={ui.showGrid}
-          className={cn(ui.showGrid && 'text-accent')}
-          onClick={() => ui.set({ showGrid: !ui.showGrid })}
-        >
-          <Grid3x3 size={14} />
-        </Button>
-      </Tooltip>
-      <DropdownMenu
-        width={220}
-        trigger={({ toggle }) => (
-          <Tooltip label="Camera bookmarks" shortcut="⇧ B">
-            <Button variant="ghost" size="icon-sm" onClick={toggle}>
-              <Bookmark size={14} />
-            </Button>
-          </Tooltip>
+      <button
+        type="button"
+        onClick={() => set({ paletteOpen: true })}
+        aria-label="Search places and commands"
+        className={cn(
+          'flex h-8 items-center gap-2 rounded border border-line-strong bg-raised px-2.5 text-sm text-ink-faint transition-colors hover:bg-overlay hover:text-ink-muted',
+          phone ? 'w-8 justify-center px-0' : 'w-[min(34vw,380px)]',
         )}
-        items={
-          ui.bookmarks.length === 0
-            ? [
-                {
-                  label: 'Bookmark this view',
-                  icon: <Bookmark size={13} />,
-                  onClick: () => window.dispatchEvent(new Event('atlas:bookmark-camera')),
-                },
-              ]
-            : [
-                {
-                  label: 'Bookmark this view',
-                  icon: <Bookmark size={13} />,
-                  onClick: () => window.dispatchEvent(new Event('atlas:bookmark-camera')),
-                },
-                'separator' as const,
-                ...ui.bookmarks.map((b) => ({
-                  label: b.name,
-                  icon: <Focus size={13} />,
-                  onClick: () => emit('camera:pose', { position: b.position, target: b.target }),
-                })),
-                'separator' as const,
-                {
-                  label: 'Clear bookmarks',
-                  icon: <Trash2 size={13} />,
-                  danger: true,
-                  onClick: () => ui.bookmarks.forEach((b) => ui.removeBookmark(b.id)),
-                },
-              ]
-        }
-      />
-      <Tooltip label="Cinematic fly-through">
-        <Button variant="ghost" size="icon-sm" onClick={() => emit('camera:flythrough')}>
-          <Clapperboard size={14} />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Screenshot">
-        <Button variant="ghost" size="icon-sm" onClick={() => emit('viewport:screenshot')}>
-          <Camera size={14} />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Fullscreen" shortcut="⇧ F">
-        <Button variant="ghost" size="icon-sm" onClick={() => emit('viewport:fullscreen')}>
-          <Maximize2 size={14} />
-        </Button>
-      </Tooltip>
-
-      <div className="h-4 w-px bg-line" />
-
-      <Tooltip label="Undo" shortcut={`${modKey} Z`}>
-        <Button variant="ghost" size="icon-sm" disabled={!canUndo} onClick={undo}>
-          <Undo2 size={14} />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Redo" shortcut={`${modKey} ⇧ Z`}>
-        <Button variant="ghost" size="icon-sm" disabled={!canRedo} onClick={redo}>
-          <Redo2 size={14} />
-        </Button>
-      </Tooltip>
-
-      <DropdownMenu
-        width={230}
-        trigger={({ toggle }) => (
-          <Button variant="default" size="sm" onClick={toggle} className="ml-1">
-            <Download size={13} />
-            Export
-          </Button>
+      >
+        <Search size={14} />
+        {!phone && (
+          <>
+            <span className="flex-1 truncate text-left">Find a place or a command</span>
+            <kbd className="hidden font-mono text-2xs md:inline">{modKey} K</kbd>
+          </>
         )}
-        items={[
-          { label: 'Scene as GLB', hint: '.glb', onClick: () => emit('export:gltf') },
-          { label: 'Scene as OBJ', hint: '.obj', onClick: () => emit('export:obj') },
-          { label: 'Screenshot', hint: '.png', onClick: () => emit('viewport:screenshot') },
-          'separator',
-          {
-            label: 'Project file (share)',
-            hint: '.atlas3d',
-            onClick: () => {
-              const rec = useProjectStore.getState().toRecord(null);
-              if (rec) {
-                exportProjectFile(rec);
-                useProjectStore
-                  .getState()
-                  .log('success', 'Project exported — open the .atlas3d file on any machine running Atlas 3D');
-              }
-            },
-          },
-        ]}
-      />
+      </button>
 
-      <Tooltip label={ui.theme === 'dark' ? 'Light mode' : 'Dark mode'}>
-        <Button variant="ghost" size="icon-sm" onClick={ui.toggleTheme}>
-          {ui.theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-        </Button>
-      </Tooltip>
-      <Tooltip label="Settings">
-        <Button variant="ghost" size="icon-sm" onClick={() => ui.set({ settingsOpen: true })}>
-          <Settings2 size={14} />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Command palette" shortcut={`${modKey} K`}>
-        <Button variant="ghost" size="icon-sm" onClick={() => ui.set({ paletteOpen: true })}>
-          <Command size={14} />
-        </Button>
-      </Tooltip>
+      <div className={cn('flex items-center justify-end gap-0.5', !phone && 'flex-1')}>
+        <IconButton label="Undo" shortcut={`${modKey} Z`} disabled={!canUndo} onClick={undo}>
+          <Undo2 size={16} />
+        </IconButton>
+        <IconButton label="Redo" shortcut={`${modKey} ⇧ Z`} disabled={!canRedo} onClick={redo}>
+          <Redo2 size={16} />
+        </IconButton>
+        {phone ? (
+          <DropdownMenu
+            width={272}
+            trigger={({ toggle, open, ref }) => (
+              <IconButton
+                ref={ref}
+                label="More"
+                aria-haspopup="menu"
+                aria-expanded={open}
+                onClick={toggle}
+              >
+                <MoreHorizontal size={18} />
+              </IconButton>
+            )}
+            items={[
+              ...exportItems(),
+              'separator',
+              { label: 'History', onClick: () => openPanel('history') },
+              { label: 'Starter worlds', onClick: () => openPanel('worlds') },
+              {
+                label: theme === 'dark' ? 'Light theme' : 'Dark theme',
+                onClick: toggleTheme,
+              },
+              { label: 'Settings', onClick: () => set({ settingsOpen: true }) },
+            ]}
+          />
+        ) : (
+          <>
+            <span className="mx-1 h-5 w-px bg-line-strong" aria-hidden />
+            <DropdownMenu
+              width={284}
+              trigger={({ toggle, open, ref }) => (
+                <Button ref={ref} onClick={toggle} aria-haspopup="menu" aria-expanded={open}>
+                  <Download size={14} />
+                  Export
+                </Button>
+              )}
+              items={exportItems()}
+            />
+            <span className="w-1" aria-hidden />
+            <IconButton
+              label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+              onClick={toggleTheme}
+            >
+              {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+            </IconButton>
+            {screen === 'wide' && (
+              <IconButton
+                label="Keyboard shortcuts"
+                shortcut="?"
+                onClick={() => set({ shortcutsOpen: true })}
+              >
+                <Keyboard size={16} />
+              </IconButton>
+            )}
+            <IconButton label="Settings" onClick={() => set({ settingsOpen: true })}>
+              <Settings2 size={16} />
+            </IconButton>
+            <IconButton
+              label="Design and assistant"
+              shortcut={`${modKey} I`}
+              active={screen === 'wide' ? rightOpen : sheet === 'design' || sheet === 'assistant'}
+              onClick={() => togglePanel('right')}
+            >
+              <PanelRight size={16} />
+            </IconButton>
+          </>
+        )}
+      </div>
     </header>
   );
 }

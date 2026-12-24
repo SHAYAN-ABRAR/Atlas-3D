@@ -52,10 +52,25 @@ export interface LightingPresetDef {
   sunIntensity: number;
   sunColor: string;
   ambient: number;
-  sky: { turbidity: number; rayleigh: number; mieCoefficient: number; mieDirectionalG: number } | null;
+  /** Atmospheric scattering for clear skies; null uses the zenith color instead. */
+  sky: {
+    turbidity: number;
+    rayleigh: number;
+    mieCoefficient: number;
+    mieDirectionalG: number;
+    /** Contrast and brightness of the finished sky. */
+    air: [number, number];
+  } | null;
+  zenith: string;
   background: string;
   fogColor: string;
   fogBase: number;
+  /** 0 clear, 1 closed. */
+  clouds: number;
+  /** Sunlit and shaded sides of the clouds. */
+  cloudColors: [string, string];
+  /** Breeze strength: 1 moves leaves, 2 bends trees. */
+  wind: number;
   stars: boolean;
   /** Emissive intensity of building windows. */
   windowGlow: number;
@@ -65,52 +80,59 @@ export interface LightingPresetDef {
 export const LIGHTING_PRESETS: Record<LightingPreset, LightingPresetDef> = {
   day: {
     label: 'Midday',
-    elevation: 55, azimuth: 130, sunIntensity: 2.6, sunColor: '#fff4e0',
-    ambient: 0.62,
-    sky: { turbidity: 6, rayleigh: 1.2, mieCoefficient: 0.004, mieDirectionalG: 0.75 },
-    background: '#b9cfe0', fogColor: '#c6d5e0', fogBase: 0.0012, stars: false, windowGlow: 0, exposure: 1.0,
+    elevation: 48, azimuth: 130, sunIntensity: 4.6, sunColor: '#fff0da',
+    ambient: 0.72,
+    sky: { turbidity: 1.8, rayleigh: 0.72, mieCoefficient: 0.003, mieDirectionalG: 0.78, air: [2.6, 0.42] },
+    zenith: '#3f78b5', background: '#c3d3de', fogColor: '#c3d2dd', fogBase: 0.0009,
+    clouds: 0.47, cloudColors: ['#ffffff', '#b7c4d2'], wind: 1, stars: false, windowGlow: 0, exposure: 1.05,
   },
   dawn: {
     label: 'Dawn',
-    elevation: 8, azimuth: 85, sunIntensity: 1.8, sunColor: '#ffd9b0',
-    ambient: 0.5,
-    sky: { turbidity: 8, rayleigh: 2.6, mieCoefficient: 0.006, mieDirectionalG: 0.8 },
-    background: '#d8c2c9', fogColor: '#d9c6c2', fogBase: 0.0022, stars: false, windowGlow: 0.5, exposure: 0.92,
+    elevation: 9, azimuth: 85, sunIntensity: 3.4, sunColor: '#ffcb94',
+    ambient: 0.62,
+    sky: { turbidity: 4, rayleigh: 1.1, mieCoefficient: 0.004, mieDirectionalG: 0.82, air: [1.5, 0.5] },
+    zenith: '#6d86a8', background: '#d9c5bd', fogColor: '#d8c4bb', fogBase: 0.0021,
+    clouds: 0.44, cloudColors: ['#ffe0c4', '#a59cab'], wind: 0.6, stars: false, windowGlow: 0.55, exposure: 1.1,
   },
   sunset: {
     label: 'Sunset',
-    elevation: 4, azimuth: 255, sunIntensity: 2.2, sunColor: '#ff9e5e',
-    ambient: 0.46,
-    sky: { turbidity: 10, rayleigh: 3.2, mieCoefficient: 0.009, mieDirectionalG: 0.82 },
-    background: '#e0a380', fogColor: '#d9a184', fogBase: 0.0018, stars: false, windowGlow: 0.9, exposure: 0.9,
+    elevation: 6, azimuth: 255, sunIntensity: 3.8, sunColor: '#ff9a55',
+    ambient: 0.56,
+    sky: { turbidity: 6, rayleigh: 1.5, mieCoefficient: 0.006, mieDirectionalG: 0.84, air: [1.45, 0.42] },
+    zenith: '#58688c', background: '#dba784', fogColor: '#d6a588', fogBase: 0.0017,
+    clouds: 0.48, cloudColors: ['#ffbd8a', '#8c7488'], wind: 0.8, stars: false, windowGlow: 0.95, exposure: 1.1,
   },
   night: {
     label: 'Night',
-    elevation: -12, azimuth: 200, sunIntensity: 0.12, sunColor: '#8fa8ff',
-    ambient: 0.2,
+    elevation: 34, azimuth: 200, sunIntensity: 0.8, sunColor: '#a9bdea',
+    ambient: 1.5,
     sky: null,
-    background: '#0a0e18', fogColor: '#0a0e18', fogBase: 0.0016, stars: true, windowGlow: 1.6, exposure: 0.95,
+    zenith: '#0b1424', background: '#1d2a40', fogColor: '#1b2638', fogBase: 0.0013,
+    clouds: 0.34, cloudColors: ['#3a4a66', '#141d30'], wind: 0.6, stars: true, windowGlow: 1.35, exposure: 1.35,
   },
   overcast: {
     label: 'Overcast',
-    elevation: 40, azimuth: 150, sunIntensity: 0.9, sunColor: '#dfe4ea',
-    ambient: 0.85,
+    elevation: 46, azimuth: 150, sunIntensity: 1.1, sunColor: '#e6ebf0',
+    ambient: 1.35,
     sky: null,
-    background: '#9aa4ad', fogColor: '#9aa4ad', fogBase: 0.003, stars: false, windowGlow: 0.25, exposure: 0.95,
+    zenith: '#87939e', background: '#aab4bb', fogColor: '#a9b3ba', fogBase: 0.0026,
+    clouds: 0.98, cloudColors: ['#c9d0d5', '#828d97'], wind: 1.25, stars: false, windowGlow: 0.3, exposure: 1.2,
   },
   rain: {
     label: 'Rainy evening',
-    elevation: 18, azimuth: 210, sunIntensity: 0.5, sunColor: '#aebdd0',
-    ambient: 0.58,
+    elevation: 24, azimuth: 210, sunIntensity: 0.6, sunColor: '#b4c2d2',
+    ambient: 1.3,
     sky: null,
-    background: '#5c6874', fogColor: '#5a6570', fogBase: 0.0045, stars: false, windowGlow: 1.1, exposure: 0.88,
+    zenith: '#3f4a55', background: '#5f6b76', fogColor: '#5d6973', fogBase: 0.004,
+    clouds: 1, cloudColors: ['#7a8691', '#3b454f'], wind: 1.8, stars: false, windowGlow: 1.05, exposure: 1.3,
   },
   cyberpunk: {
     label: 'Cyberpunk night',
-    elevation: -8, azimuth: 0, sunIntensity: 0.1, sunColor: '#7f7fff',
-    ambient: 0.26,
+    elevation: 28, azimuth: 0, sunIntensity: 0.5, sunColor: '#93a2d8',
+    ambient: 1.6,
     sky: null,
-    background: '#0b0714', fogColor: '#170d26', fogBase: 0.0032, stars: true, windowGlow: 2.2, exposure: 1.05,
+    zenith: '#0b0d18', background: '#282537', fogColor: '#262335', fogBase: 0.0026,
+    clouds: 0.8, cloudColors: ['#4a4258', '#1b1927'], wind: 0.9, stars: false, windowGlow: 1.6, exposure: 1.35,
   },
 };
 
@@ -136,7 +158,7 @@ export interface BuildingStyleDef {
 export const BUILDING_STYLES: Record<BuildingStyle, BuildingStyleDef> = {
   modern: {
     label: 'Modern',
-    walls: ['#b9bec4', '#a7adb4', '#8f959c', '#c9cdd1', '#7d838a', '#adb8c0'],
+    walls: ['#cdc6b9', '#b4b3ae', '#dcd9d1', '#a59f94', '#8d9296', '#c2b39c', '#b7bdc0'],
     roofs: ['#6b7076', '#5d6268'],
     roofType: 'flat', floorHeight: 3.1, minFootprint: 8, maxFootprint: 15,
     roughness: 0.5, metalness: 0.12, windowColor: '#ffd98a', heightBias: 1,
@@ -164,14 +186,14 @@ export const BUILDING_STYLES: Record<BuildingStyle, BuildingStyleDef> = {
   },
   nordic: {
     label: 'Nordic',
-    walls: ['#8f3b2e', '#7d5136', '#3f4a52', '#c8beac', '#5d6b5a', '#a3502f'],
+    walls: ['#84402f', '#7d5136', '#3f4a52', '#c8beac', '#5d6b5a', '#96573b'],
     roofs: ['#2e3338', '#3a4046', '#443d33'],
     roofType: 'pyramid', floorHeight: 2.9, minFootprint: 6, maxFootprint: 11,
     roughness: 0.88, metalness: 0.03, windowColor: '#ffcf7d', heightBias: 0.24,
   },
   industrial: {
     label: 'Industrial',
-    walls: ['#8a8078', '#75706a', '#9b9288', '#6a655f', '#b0473a'],
+    walls: ['#8a8078', '#75706a', '#9b9288', '#6a655f', '#935a4b'],
     roofs: ['#4c4844', '#57534e'],
     roofType: 'flat', floorHeight: 4.2, minFootprint: 12, maxFootprint: 22,
     roughness: 0.68, metalness: 0.15, windowColor: '#cfe3ff', heightBias: 0.45,
@@ -238,11 +260,23 @@ export const TERRAIN_PALETTES: Record<TerrainStyle, TerrainPalette> = {
   canyon: { stops: ['#d9a06a', '#c08050', '#a06844', '#8a5638', '#c9915f'] },
 };
 
-/** Presets the "Optimize" command and quality settings map to. */
+/**
+ * Presets the "Optimize" command and quality settings map to. `leaves` is how
+ * far (in metres) trees keep full and medium detail; `grass` counts tufts.
+ */
 export const QUALITY_LEVELS = {
-  mobile: { label: 'Mobile', dpr: 1, shadows: false, shadowMap: 1024, vegetationScale: 0.4 },
-  balanced: { label: 'Balanced', dpr: 1.5, shadows: true, shadowMap: 2048, vegetationScale: 1 },
-  quality: { label: 'Quality', dpr: 2, shadows: true, shadowMap: 4096, vegetationScale: 1 },
+  mobile: {
+    label: 'Mobile', dpr: 1, shadows: false, shadowMap: 1024, vegetationScale: 0.4,
+    leaves: [28, 95], grass: 0, cars: 24, people: 0, clouds: false,
+  },
+  balanced: {
+    label: 'Balanced', dpr: 1.5, shadows: true, shadowMap: 2048, vegetationScale: 1,
+    leaves: [60, 190], grass: 30000, cars: 70, people: 60, clouds: true,
+  },
+  quality: {
+    label: 'Quality', dpr: 2, shadows: true, shadowMap: 4096, vegetationScale: 1,
+    leaves: [105, 320], grass: 64000, cars: 120, people: 130, clouds: true,
+  },
 } as const;
 
 export type QualityLevel = keyof typeof QUALITY_LEVELS;

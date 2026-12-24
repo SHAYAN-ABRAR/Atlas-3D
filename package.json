@@ -8,14 +8,15 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --test tests/regressions.test.mjs",
+    "test": "node --test tests/regressions.test.mjs tests/places.test.mjs tests/traffic.test.mjs",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\""
   },
   "dependencies": {
+    "@fontsource-variable/overpass": "^5.3.1",
+    "@fontsource-variable/overpass-mono": "^5.3.1",
     "@react-three/drei": "^9.114.0",
     "@react-three/fiber": "^8.17.10",
     "clsx": "^2.1.1",
-    "framer-motion": "^11.11.0",
     "leva": "^0.9.35",
     "lucide-react": "^0.446.0",
     "next": "^14.2.13",

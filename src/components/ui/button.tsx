@@ -1,50 +1,93 @@
 'use client';
 
-import { motion, type HTMLMotionProps } from 'framer-motion';
-import { forwardRef } from 'react';
+import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
+import { Tooltip, type TooltipSide } from './tooltip';
 
 type Variant = 'primary' | 'default' | 'ghost' | 'danger';
-type Size = 'sm' | 'md' | 'icon' | 'icon-sm';
+type Size = 'sm' | 'md' | 'lg' | 'icon' | 'icon-sm';
 
-export interface ButtonProps extends HTMLMotionProps<'button'> {
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant;
   size?: Size;
 }
 
 const variants: Record<Variant, string> = {
-  primary:
-    'bg-accent text-accent-fg hover:brightness-110 shadow-soft border border-transparent font-medium',
+  primary: 'bg-accent text-accent-fg font-semibold hover:brightness-105 active:brightness-95',
   default:
-    'bg-raised text-ink border border-line hover:bg-overlay hover:border-line-strong',
-  ghost: 'text-ink-muted hover:text-ink hover:bg-overlay border border-transparent',
-  danger: 'text-danger hover:bg-danger/10 border border-transparent',
+    'border border-line-strong bg-raised text-ink hover:bg-overlay active:bg-line active:border-line-strong',
+  ghost: 'text-ink-muted hover:bg-overlay hover:text-ink active:bg-line',
+  danger:
+    'border border-line-strong text-danger hover:bg-danger/10 hover:border-danger/50 active:bg-danger/20',
 };
 
 const sizes: Record<Size, string> = {
   sm: 'h-7 px-2.5 text-xs gap-1.5',
-  md: 'h-8 px-3.5 text-[13px] gap-2',
+  md: 'h-8 px-3 text-sm gap-2',
+  lg: 'h-11 px-5 text-base gap-2',
   icon: 'h-8 w-8',
   'icon-sm': 'h-7 w-7',
 };
 
+export const buttonClass = (variant: Variant = 'default', size: Size = 'md') =>
+  cn(
+    'inline-flex shrink-0 select-none items-center justify-center whitespace-nowrap rounded transition-colors duration-100',
+    'disabled:pointer-events-none disabled:opacity-40',
+    variants[variant],
+    sizes[size],
+  );
+
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { className, variant = 'default', size = 'md', ...props },
+  { className, variant = 'default', size = 'md', type = 'button', ...props },
   ref,
 ) {
   return (
-    <motion.button
+    <button
       ref={ref}
-      whileTap={{ scale: 0.97 }}
-      transition={{ duration: 0.1 }}
-      className={cn(
-        'inline-flex select-none items-center justify-center rounded outline-none transition-colors duration-100',
-        'focus-visible:ring-2 focus-visible:ring-accent/50 disabled:pointer-events-none disabled:opacity-45',
-        variants[variant],
-        sizes[size],
-        className,
-      )}
+      type={type}
+      className={cn(buttonClass(variant, size), className)}
       {...props}
     />
+  );
+});
+
+interface IconButtonProps extends Omit<ButtonProps, 'children'> {
+  /** Says what the button does: read out by screen readers and shown on hover. */
+  label: string;
+  shortcut?: string;
+  side?: TooltipSide;
+  /** For toggles: whether it is on. */
+  active?: boolean;
+  children: ReactNode;
+}
+
+export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(
+  {
+    label,
+    shortcut,
+    side,
+    active,
+    className,
+    variant = 'ghost',
+    size = 'icon',
+    children,
+    ...props
+  },
+  ref,
+) {
+  return (
+    <Tooltip label={label} shortcut={shortcut} side={side}>
+      <Button
+        ref={ref}
+        variant={variant}
+        size={size}
+        aria-label={label}
+        aria-pressed={active}
+        className={cn(active && 'bg-overlay text-accent-ink hover:text-accent-ink', className)}
+        {...props}
+      >
+        {children}
+      </Button>
+    </Tooltip>
   );
 });

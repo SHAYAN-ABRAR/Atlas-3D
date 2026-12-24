@@ -7,40 +7,46 @@ export interface ShortcutDef {
 
 export const SHORTCUT_GROUPS: { title: string; items: ShortcutDef[] }[] = [
   {
-    title: 'General',
+    title: 'Project',
     items: [
-      { keys: `${modKey} K`, label: 'Command palette' },
-      { keys: `${modKey} S`, label: 'Save project' },
+      { keys: `${modKey} K`, label: 'Find a place or a command' },
+      { keys: 'L', label: 'Build a real place' },
+      { keys: `${modKey} S`, label: 'Save' },
       { keys: `${modKey} Z`, label: 'Undo' },
       { keys: `${modKey} ⇧ Z`, label: 'Redo' },
-      { keys: '?', label: 'Keyboard shortcuts' },
-    ],
-  },
-  {
-    title: 'Workspace',
-    items: [
-      { keys: `${modKey} B`, label: 'Toggle left panel' },
-      { keys: `${modKey} I`, label: 'Toggle right panel' },
-      { keys: `${modKey} J`, label: 'Toggle bottom panel' },
+      { keys: '?', label: 'This list' },
     ],
   },
   {
     title: 'Camera',
     items: [
-      { keys: '1', label: 'Orbit mode  ·  WASD pan' },
-      { keys: '2', label: 'Walk mode  ·  WASD + Space' },
-      { keys: '3', label: 'Fly mode  ·  WASD + E/Q' },
-      { keys: 'F', label: 'Frame world' },
-      { keys: '⇧ B', label: 'Bookmark camera' },
-      { keys: '⇧ F', label: 'Fullscreen viewport' },
+      { keys: '1', label: 'Orbit' },
+      { keys: '2', label: 'Walk' },
+      { keys: '3', label: 'Fly' },
+      { keys: 'F', label: 'Show everything' },
+      { keys: '⇧ B', label: 'Save this view' },
+      { keys: '⇧ F', label: 'Full screen' },
     ],
   },
   {
-    title: 'Viewport',
+    title: 'Moving, after a click on the scene',
     items: [
-      { keys: 'G', label: 'Toggle grid' },
-      { keys: 'M', label: 'Toggle minimap' },
-      { keys: 'P', label: 'Performance overlay' },
+      { keys: 'W A S D', label: 'Move, in every camera' },
+      { keys: '⇧', label: 'Faster' },
+      { keys: 'Space', label: 'Jump on foot, rise in flight' },
+      { keys: 'E Q', label: 'Rise and sink in flight' },
+      { keys: 'Esc', label: 'Get the pointer back' },
+    ],
+  },
+  {
+    title: 'Studio',
+    items: [
+      { keys: `${modKey} B`, label: 'Left panel' },
+      { keys: `${modKey} I`, label: 'Right panel' },
+      { keys: `${modKey} J`, label: 'Activity' },
+      { keys: 'M', label: 'Overview map' },
+      { keys: 'G', label: 'Grid' },
+      { keys: 'P', label: 'Frame timings' },
     ],
   },
 ];

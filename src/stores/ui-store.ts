@@ -6,9 +6,26 @@ import type { CameraBookmark } from '@/types/project';
 
 export type Theme = 'dark' | 'light';
 export type CameraMode = 'orbit' | 'walk' | 'fly';
-export type LeftTab = 'scene' | 'assets' | 'history';
+export type LeftTab = 'layers' | 'place' | 'worlds' | 'history';
 export type RightTab = 'design' | 'assistant';
 export type BottomTab = 'console' | 'performance' | 'generation';
+export type PanelId = LeftTab | RightTab;
+
+/** Work in progress that the studio shows as a line of text with a way out. */
+export interface Task {
+  label: string;
+  cancel: () => void;
+}
+
+/** Room for panels beside the viewport. Below this they open over it, one at a time. */
+export const WIDE_QUERY = '(min-width: 1100px)';
+/** Phones start on the light setting; anyone can raise it under Display. */
+const firstQuality = (): QualityLevel =>
+  typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse) and (max-width: 900px)').matches
+    ? 'mobile'
+    : 'balanced';
+const isWide = () => typeof window === 'undefined' || window.matchMedia(WIDE_QUERY).matches;
+const isRight = (id: PanelId): id is RightTab => id === 'design' || id === 'assistant';
 
 export interface LayerVisibility {
   terrain: boolean;
@@ -16,6 +33,7 @@ export interface LayerVisibility {
   roads: boolean;
   buildings: boolean;
   vegetation: boolean;
+  traffic: boolean;
   effects: boolean;
 }
 
@@ -42,10 +60,18 @@ interface UIStore {
   autoQuality: boolean;
   bookmarks: CameraBookmark[];
   layers: LayerVisibility;
+  /** First-use hint for the orbit camera has been shown. */
+  hintSeen: boolean;
   // Overlays (transient — not persisted)
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   settingsOpen: boolean;
+  placeOpen: boolean;
+  /** Search the place dialog runs as it opens. */
+  placeQuery: string;
+  /** The one panel open over the viewport on smaller screens. */
+  sheet: PanelId | null;
+  task: Task | null;
   // AI settings
   ollamaUrl: string;
   ollamaModel: string;
@@ -54,6 +80,8 @@ interface UIStore {
   toggleTheme: () => void;
   set: (partial: Partial<UIStore>) => void;
   togglePanel: (which: 'left' | 'right' | 'bottom') => void;
+  /** Shows a panel wherever this screen has room for it. */
+  openPanel: (id: PanelId) => void;
   toggleLayer: (layer: keyof LayerVisibility) => void;
   addBookmark: (b: CameraBookmark) => void;
   removeBookmark: (id: string) => void;
@@ -65,20 +93,20 @@ export const useUIStore = create<UIStore>()(
       theme: 'dark',
       leftOpen: true,
       rightOpen: true,
-      bottomOpen: true,
-      leftWidth: 264,
-      rightWidth: 320,
-      bottomHeight: 176,
-      leftTab: 'scene',
+      bottomOpen: false,
+      leftWidth: 272,
+      rightWidth: 300,
+      bottomHeight: 184,
+      leftTab: 'layers',
       rightTab: 'design',
       bottomTab: 'console',
       cameraMode: 'orbit',
-      showGrid: true,
-      showGizmo: true,
+      showGrid: false,
+      showGizmo: false,
       showMinimap: true,
       showPerf: false,
       showTuning: false,
-      quality: 'balanced',
+      quality: firstQuality(),
       autoQuality: true,
       bookmarks: [],
       layers: {
@@ -87,11 +115,17 @@ export const useUIStore = create<UIStore>()(
         roads: true,
         buildings: true,
         vegetation: true,
+        traffic: true,
         effects: true,
       },
+      hintSeen: false,
       paletteOpen: false,
       shortcutsOpen: false,
       settingsOpen: false,
+      placeOpen: false,
+      placeQuery: '',
+      sheet: null,
+      task: null,
       ollamaUrl: OLLAMA_DEFAULT_URL,
       ollamaModel: OLLAMA_DEFAULT_MODEL,
 
@@ -104,13 +138,18 @@ export const useUIStore = create<UIStore>()(
       toggleTheme: () => get().setTheme(get().theme === 'dark' ? 'light' : 'dark'),
       set: (partial) => set(partial),
       togglePanel: (which) =>
-        set((s) =>
-          which === 'left'
-            ? { leftOpen: !s.leftOpen }
-            : which === 'right'
-              ? { rightOpen: !s.rightOpen }
-              : { bottomOpen: !s.bottomOpen },
-        ),
+        set((s) => {
+          if (which === 'bottom') return { bottomOpen: !s.bottomOpen };
+          if (isWide())
+            return which === 'left' ? { leftOpen: !s.leftOpen } : { rightOpen: !s.rightOpen };
+          const id = which === 'left' ? s.leftTab : s.rightTab;
+          return { sheet: s.sheet === id ? null : id };
+        }),
+      openPanel: (id) =>
+        set({
+          ...(isRight(id) ? { rightTab: id } : { leftTab: id }),
+          ...(!isWide() ? { sheet: id } : isRight(id) ? { rightOpen: true } : { leftOpen: true }),
+        }),
       toggleLayer: (layer) =>
         set((s) => ({ layers: { ...s.layers, [layer]: !s.layers[layer] } })),
       addBookmark: (b) => set((s) => ({ bookmarks: [...s.bookmarks, b].slice(-12) })),
@@ -120,9 +159,21 @@ export const useUIStore = create<UIStore>()(
     {
       name: `${STORAGE_PREFIX}ui`,
       storage: createJSONStorage(() => localStorage),
-      version: 2,
-      migrate: (persisted) => {
+      version: 3,
+      migrate: (persisted, version) => {
         const s = persisted as Partial<UIStore>;
+        if (version < 3) {
+          // The layout changed: renamed panels, and helpers that start out hidden.
+          const renamed: Record<string, LeftTab> = { scene: 'layers', assets: 'place', history: 'history' };
+          s.leftTab = renamed[s.leftTab ?? ''] ?? 'layers';
+          Object.assign(s, {
+            bottomOpen: false,
+            showGrid: false,
+            showGizmo: false,
+            leftWidth: 272,
+            rightWidth: 300,
+          });
+        }
         // Retired default models: replace with the current default so a
         // shipped default change reaches existing browsers. A model the
         // user typed in Settings themselves is never one of these.
@@ -150,6 +201,7 @@ export const useUIStore = create<UIStore>()(
         quality: s.quality,
         autoQuality: s.autoQuality,
         bookmarks: s.bookmarks,
+        hintSeen: s.hintSeen,
         ollamaUrl: s.ollamaUrl,
         ollamaModel: s.ollamaModel,
       }),

@@ -77,6 +77,59 @@ export interface MaterialSettings {
   override: MaterialOverride;
 }
 
+/** Where on Earth a map was taken from. */
+export interface GeoReference {
+  /** Centre of the mapped square, WGS84 degrees. */
+  lat: number;
+  lon: number;
+  /** [south, west, north, east] in degrees. */
+  bbox: [number, number, number, number];
+  /** Side of the mapped square. Real places build at one unit per metre. */
+  sideMeters: number;
+  /** Full address from the geocoder. */
+  address?: string;
+  /** ISO 3166-1 alpha-2, lower case. Decides which side traffic drives on. */
+  countryCode?: string;
+  /** How the position was found. */
+  method: 'search' | 'coordinates' | 'labels' | 'photo';
+}
+
+/** Ground elevation over the mapped square, north-west corner first, row-major. */
+export interface ElevationGrid {
+  width: number;
+  height: number;
+  /** Metres above sea level. */
+  values: number[];
+  source: 'terrain-tiles' | 'open-meteo';
+}
+
+/** One street centerline in grid coordinates (0..width floats). */
+export interface RoadPath {
+  /** Width multiplier of the base street, by road class. */
+  w: number;
+  pts: [number, number][];
+  /** Carriageway width in metres. Set for real places. */
+  m?: number;
+  lanes?: number;
+  oneway?: boolean;
+  /** Metres above the ground for flyovers. */
+  deck?: number;
+  /** Paths for people, not vehicles. */
+  foot?: boolean;
+}
+
+/** A real building outline in grid coordinates. */
+export interface Footprint {
+  /** Outer ring as x0, z0, x1, z1… without a closing point. */
+  ring: number[];
+  holes?: number[][];
+  /** Roof height in metres when the map records it. */
+  h?: number;
+  /** Height of the underside, for parts that start above the ground. */
+  base?: number;
+  roof?: 'flat' | 'pyramid';
+}
+
 /** Classified cells from an uploaded map. Values: 0 terrain, 1 water, 2 vegetation, 3 road, 4 building. */
 export interface MapAnalysis {
   width: number;
@@ -92,9 +145,14 @@ export interface MapAnalysis {
    * Exact road centerlines in grid coordinates (0..width floats), present
    * when the map came from real OSM data. Generation uses these directly so
    * streets keep their true curves instead of being re-traced from cells.
-   * `w` is a width multiplier by road class.
    */
-  roadPaths?: { w: number; pts: [number, number][] }[];
+  roadPaths?: RoadPath[];
+  /** Present when the map is a known place: the world then builds to scale. */
+  geo?: GeoReference;
+  elevation?: ElevationGrid;
+  footprints?: Footprint[];
+  /** Individually mapped trees, grid coordinates. */
+  treePoints?: [number, number][];
   coverage: { water: number; vegetation: number; road: number; building: number };
 }
 
@@ -108,8 +166,11 @@ export interface WorldState {
   lighting: LightingSettings;
   effects: EffectsSettings;
   materials: MaterialSettings;
-  /** When set and enabled, generation is guided by the analyzed map. */
-  map: { enabled: boolean; analysis: MapAnalysis | null };
+  /**
+   * When set and enabled, generation is guided by the analyzed map.
+   * `exaggeration` stretches real elevation; 1 is true to life.
+   */
+  map: { enabled: boolean; analysis: MapAnalysis | null; exaggeration?: number };
 }
 
 /* ------------------------------------------------------------------ */
@@ -133,6 +194,14 @@ export interface RoadSegment {
 export interface RoadPolyline {
   pts: [number, number][];
   width: number;
+  /** Travel lanes over the whole carriageway. Derived from width when absent. */
+  lanes?: number;
+  oneway?: boolean;
+  /** Flyover deck height above the ground. */
+  deck?: number;
+  foot?: boolean;
+  /** Sidewalk width on each side. The world's sidewalk setting decides when absent. */
+  walk?: number;
 }
 
 /**
@@ -144,6 +213,8 @@ export interface RoadJunction {
   x: number;
   z: number;
   ring: [number, number][];
+  /** Ribbons that meet here and which end of each one does. */
+  arms?: { ribbon: number; head: boolean }[];
 }
 
 export interface BuildingInstance {
@@ -158,6 +229,13 @@ export interface BuildingInstance {
   y: number;
   colorIndex: number;
   hasRoof: boolean;
+  /** Lowest ground under the footprint, so foundations never float. */
+  footing?: number;
+  /** Real outline in world units when it is not a plain rectangle. */
+  ring?: [number, number][];
+  holes?: [number, number][][];
+  /** Height of the underside above `y`, for parts that start above the ground. */
+  base?: number;
 }
 
 export interface TreeInstance {
@@ -195,4 +273,14 @@ export interface GeneratedWorld {
   trees: TreeInstance[];
   stats: WorldStats;
   heightAt: (x: number, z: number) => number;
+  /** Water surface height. Constant for generated worlds, per water body for real places. */
+  waterAt: (x: number, z: number) => number;
+  /** Ground beyond the world's edge, so the horizon is land instead of a cliff. */
+  apronAt: (x: number, z: number) => number;
+  /** Set when the world is a real place. */
+  geo: GeoReference | null;
+  /** Metres above sea level at y = 0. */
+  seaLevelOffset: number;
+  /** How long generation took, in milliseconds. */
+  ms: number;
 }

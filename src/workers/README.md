@@ -52,8 +52,8 @@ uploaded image
       │
       ▼
 analyzeMapImage()            (src/services/map-analysis.ts)
-  ├─ try auto-location first  (src/services/geolocate.ts: OCR → Nominatim →
-  │        Overpass → rasterize real OSM data; worker not involved)
+  ├─ find its position first  (src/services/geolocate.ts: coordinates, drone GPS or
+  │        printed labels → build the real place; worker not involved)
   ├─ otherwise: cover-fit draw to a 96×96 canvas, read back RGBA
   ├─ classifyInWorker(data) ──► map-analysis.worker.ts ──► classifyPixels()
   │        │

@@ -1,44 +1,42 @@
 'use client';
 
-import { motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 
 interface SwitchProps {
   checked: boolean;
   onChange: (v: boolean) => void;
-  label?: string;
+  label: string;
+  hideLabel?: boolean;
   className?: string;
 }
 
-export function Switch({ checked, onChange, label, className }: SwitchProps) {
-  const control = (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
+export function Switch({ checked, onChange, label, hideLabel, className }: SwitchProps) {
+  return (
+    <label
       className={cn(
-        'relative h-[18px] w-8 shrink-0 rounded-full border transition-colors duration-150 outline-none',
-        'focus-visible:ring-2 focus-visible:ring-accent/50',
-        checked ? 'border-accent/50 bg-accent' : 'border-line-strong bg-raised',
+        'flex cursor-pointer select-none items-center justify-between gap-3',
+        className,
       )}
     >
-      <motion.span
-        layout
-        transition={{ type: 'spring', stiffness: 600, damping: 34 }}
+      <span className={hideLabel ? 'sr-only' : 'text-xs text-ink-muted'}>{label}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={() => onChange(!checked)}
         className={cn(
-          'absolute top-[2px] h-3 w-3 rounded-full shadow-sm',
-          checked ? 'right-[2px] bg-accent-fg' : 'left-[2px] bg-ink-faint',
+          'relative h-4 w-7 shrink-0 rounded-full transition-colors duration-150',
+          checked ? 'bg-accent' : 'bg-line-strong',
         )}
-      />
-    </button>
-  );
-  if (!label) return control;
-  return (
-    <label className={cn('flex cursor-pointer items-center justify-between gap-3', className)}>
-      <span className="text-xs text-ink-muted">{label}</span>
-      {control}
+      >
+        <span
+          className={cn(
+            'absolute left-0.5 top-0.5 h-3 w-3 rounded-full transition-transform duration-150 ease-swift',
+            checked ? 'translate-x-3 bg-accent-fg' : 'bg-surface',
+          )}
+        />
+      </button>
     </label>
   );
 }

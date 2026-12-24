@@ -46,6 +46,15 @@ export async function checkOllama(config: OllamaConfig): Promise<{
   }
 }
 
+function describeMap({ map }: WorldState): string {
+  if (!map.enabled || !map.analysis) return 'none';
+  const { geo, location, sourceName } = map.analysis;
+  // Style, light and trees still apply to a real place; terrain and layout come from the map.
+  return geo
+    ? `a real place, ${location}, ${geo.sideMeters} m across, built to scale from OpenStreetMap (terrain, layout and density are fixed by the map)`
+    : `guiding generation (${sourceName})`;
+}
+
 export function buildSystemPrompt(world: WorldState, generated: GeneratedWorld): string {
   const s = generated.stats;
   return `You are Atlas, the scene assistant inside Atlas 3D — a local app that turns 2D maps into explorable procedural 3D worlds.
@@ -58,7 +67,7 @@ CURRENT SCENE
 - lighting: ${world.lighting.preset}, fog ${world.lighting.fog}
 - materials override: ${world.materials.override}
 - stats: ${s.buildings} buildings (tallest ${s.tallestBuilding.toFixed(0)}m), ${s.trees} trees, ${(s.roadLength / 1000).toFixed(1)}km roads, water ${(s.waterCoverage * 100).toFixed(0)}%, green ${(s.greenCoverage * 100).toFixed(0)}%
-- uploaded map: ${world.map.enabled && world.map.analysis ? `guiding generation (${world.map.analysis.sourceName})` : 'none'}
+- source map: ${describeMap(world)}
 
 HOW TO CHANGE THE SCENE
 When the user asks for scene changes, reply with one short conversational sentence, then a single fenced block tagged "atlas" containing JSON: {"commands":[...]}. Emit ONLY these actions:

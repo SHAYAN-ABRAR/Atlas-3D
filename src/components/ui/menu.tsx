@@ -1,8 +1,15 @@
 'use client';
 
-import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { cn } from '@/lib/utils';
+import { Popover } from './popover';
 
 export interface MenuItem {
   label: string;
@@ -14,7 +21,11 @@ export interface MenuItem {
 }
 
 interface DropdownMenuProps {
-  trigger: (props: { open: boolean; toggle: () => void }) => ReactNode;
+  trigger: (props: {
+    open: boolean;
+    toggle: () => void;
+    ref: RefObject<HTMLButtonElement>;
+  }) => ReactNode;
   items: (MenuItem | 'separator')[];
   align?: 'left' | 'right';
   width?: number;
@@ -22,68 +33,67 @@ interface DropdownMenuProps {
 
 export function DropdownMenu({ trigger, items, align = 'right', width = 208 }: DropdownMenuProps) {
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const close = () => setOpen(false);
 
+  const buttons = () =>
+    Array.from(
+      list.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
   useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    window.addEventListener('pointerdown', close);
-    window.addEventListener('keydown', esc);
-    return () => {
-      window.removeEventListener('pointerdown', close);
-      window.removeEventListener('keydown', esc);
-    };
+    if (open) buttons()[0]?.focus({ preventScroll: true });
   }, [open]);
 
+  const move = (e: KeyboardEvent) => {
+    const all = buttons();
+    const i = all.indexOf(document.activeElement as HTMLButtonElement);
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    all[(to + all.length) % all.length]?.focus();
+  };
+
   return (
-    <div className="relative" ref={ref}>
-      {trigger({ open, toggle: () => setOpen((v) => !v) })}
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0, y: -4, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -4, scale: 0.98 }}
-            transition={{ duration: 0.12, ease: [0.22, 1, 0.36, 1] }}
-            style={{ width }}
-            className={cn(
-              'absolute z-[70] mt-1 origin-top rounded-md bg-raised p-1 shadow-float',
-              align === 'right' ? 'right-0' : 'left-0',
-            )}
-          >
+    <>
+      {trigger({ open, toggle: () => setOpen((v) => !v), ref: anchor })}
+      {open && (
+        <Popover anchor={anchor} onClose={close} align={align} width={width}>
+          <div ref={list} role="menu" onKeyDown={move}>
             {items.map((item, i) =>
               item === 'separator' ? (
-                <div key={`sep-${i}`} className="mx-1 my-1 h-px bg-line" />
+                <div key={`sep-${i}`} role="separator" className="my-1 h-px bg-line" />
               ) : (
                 <button
-                  key={item.label}
+                  key={`${i}-${item.label}`}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
                   disabled={item.disabled}
                   onClick={() => {
-                    setOpen(false);
+                    close();
+                    anchor.current?.focus({ preventScroll: true });
                     item.onClick();
                   }}
                   className={cn(
-                    'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] transition-colors',
+                    'flex w-full items-center gap-2.5 rounded px-2 py-1.5 text-left text-sm outline-none',
                     'disabled:pointer-events-none disabled:opacity-40',
                     item.danger
-                      ? 'text-danger hover:bg-danger/10'
-                      : 'text-ink-muted hover:bg-overlay hover:text-ink',
+                      ? 'text-danger hover:bg-danger/10 focus:bg-danger/10'
+                      : 'text-ink-muted hover:bg-overlay hover:text-ink focus:bg-overlay focus:text-ink',
                   )}
                 >
                   {item.icon && <span className="text-ink-faint">{item.icon}</span>}
-                  <span className="flex-1">{item.label}</span>
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
                   {item.hint && (
                     <span className="font-mono text-2xs text-ink-faint">{item.hint}</span>
                   )}
                 </button>
               ),
             )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+          </div>
+        </Popover>
+      )}
+    </>
   );
 }

@@ -1,143 +1,150 @@
 'use client';
 
-import { AnimatePresence, motion } from 'framer-motion';
-import { Search } from 'lucide-react';
+import { MapPin, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Kbd } from '@/components/ui/kbd';
+import { portalRoot } from '@/components/ui/popover';
 import { buildActions, type AppAction } from '@/config/actions';
+import { parseCoordinates } from '@/lib/geo';
 import { cn } from '@/lib/utils';
+import { geocoderEnabled } from '@/services/geocode';
 import { useUIStore } from '@/stores/ui-store';
 
 export function CommandPalette() {
   const open = useUIStore((s) => s.paletteOpen);
-  const set = useUIStore((s) => s.set);
+  if (!open || typeof document === 'undefined') return null;
+  return createPortal(<Palette />, portalRoot());
+}
+
+/** One field for both jobs: run a command, or take what was typed to the map. */
+function Palette() {
+  const close = () => useUIStore.getState().set({ paletteOpen: false });
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
-
   const actions = useMemo(() => buildActions(), []);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return actions;
-    return actions.filter((a) =>
-      `${a.title} ${a.group} ${a.keywords ?? ''}`.toLowerCase().includes(q),
-    );
+  // Give focus back to whatever had it.
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    return () => before?.focus?.({ preventScroll: true });
+  }, []);
+
+  const rows = useMemo(() => {
+    const text = query.trim();
+    const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = actions.filter((a) => {
+      const hay = `${a.title} ${a.group} ${a.keywords ?? ''}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+    if (!text || (!geocoderEnabled && !parseCoordinates(text))) return matches;
+    const place: AppAction = {
+      id: 'find-place',
+      title: parseCoordinates(text) ? `Go to ${text}` : `Find “${text}” on the map`,
+      group: 'Places',
+      run: () => useUIStore.getState().set({ placeOpen: true, placeQuery: text }),
+    };
+    // A command that starts with the typed words is what was meant; otherwise it is a place.
+    const exact = matches.some((a) => a.title.toLowerCase().startsWith(text.toLowerCase()));
+    return exact ? [...matches, place] : [place, ...matches];
   }, [actions, query]);
 
-  const grouped = useMemo(() => {
-    const groups = new Map<string, AppAction[]>();
-    for (const a of filtered) {
-      const g = groups.get(a.group) ?? [];
-      g.push(a);
-      groups.set(a.group, g);
-    }
-    return Array.from(groups.entries());
-  }, [filtered]);
-
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setIndex(0);
-    }
-  }, [open]);
+    listRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [index, rows]);
 
-  useEffect(() => setIndex(0), [query]);
-
-  useEffect(() => {
-    const el = listRef.current?.querySelector('[data-active="true"]');
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [index]);
-
-  const run = (action: AppAction) => {
-    set({ paletteOpen: false });
+  const run = (action?: AppAction) => {
+    if (!action) return;
+    close();
     // Let the palette close before the action mutates heavy state.
     requestAnimationFrame(() => action.run());
   };
 
-  if (typeof document === 'undefined') return null;
-
-  return createPortal(
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.12 }}
-          className="fixed inset-0 z-[85] bg-black/40 backdrop-blur-[1px]"
-          onPointerDown={(e) => e.target === e.currentTarget && set({ paletteOpen: false })}
+  let group = '';
+  return (
+    <div
+      className="fixed inset-0 z-[92] bg-black/40 px-3 pt-[9vh]"
+      onPointerDown={(e) => e.target === e.currentTarget && close()}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search places and commands"
+        className="mx-auto w-full max-w-[560px] overflow-hidden rounded-xl bg-surface text-ink shadow-float"
+      >
+        <div className="flex items-center gap-3 border-b border-line px-4">
+          <Search size={16} className="shrink-0 text-ink-faint" />
+          <input
+            autoFocus
+            role="combobox"
+            aria-expanded
+            aria-controls="palette-list"
+            aria-activedescendant={rows[index] ? `palette-${rows[index].id}` : undefined}
+            aria-label="Place, coordinates or command"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setIndex(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') setIndex((i) => Math.min(rows.length - 1, i + 1));
+              else if (e.key === 'ArrowUp') setIndex((i) => Math.max(0, i - 1));
+              else if (e.key === 'Enter') run(rows[index]);
+              else if (e.key === 'Escape') close();
+              else if (e.key !== 'Tab') return;
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            placeholder="Find a place or a command"
+            className="h-12 min-w-0 flex-1 bg-transparent text-base text-ink outline-none placeholder:text-ink-faint"
+          />
+        </div>
+        <div
+          ref={listRef}
+          id="palette-list"
+          role="listbox"
+          aria-label="Results"
+          className="max-h-[56vh] overflow-y-auto py-1.5"
         >
-          <motion.div
-            initial={{ opacity: 0, scale: 0.97, y: -8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.98, y: -6 }}
-            transition={{ type: 'spring', stiffness: 550, damping: 40 }}
-            className="mx-auto mt-[14vh] w-full max-w-lg overflow-hidden rounded-lg bg-raised shadow-float"
-            role="dialog"
-            aria-label="Command palette"
-          >
-            <div className="flex items-center gap-2.5 border-b border-line px-3.5">
-              <Search size={14} className="text-ink-faint" />
-              <input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setIndex((i) => Math.min(filtered.length - 1, i + 1));
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setIndex((i) => Math.max(0, i - 1));
-                  } else if (e.key === 'Enter' && filtered[index]) {
-                    run(filtered[index]);
-                  }
-                }}
-                placeholder="Type a command…"
-                className="h-11 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-faint"
-              />
-              <Kbd>esc</Kbd>
-            </div>
-            <div ref={listRef} className="max-h-[46vh] overflow-y-auto p-1.5">
-              {grouped.length === 0 && (
-                <div className="px-3 py-8 text-center text-xs text-ink-faint">
-                  No matching commands
-                </div>
-              )}
-              {grouped.map(([group, items]) => (
-                <div key={group} className="mb-1">
-                  <div className="px-2.5 pb-1 pt-2 text-2xs font-medium uppercase tracking-wider text-ink-faint">
-                    {group}
-                  </div>
-                  {items.map((a) => {
-                    const i = filtered.indexOf(a);
-                    return (
-                      <button
-                        key={a.id}
-                        data-active={i === index}
-                        onPointerMove={() => setIndex(i)}
-                        onClick={() => run(a)}
-                        className={cn(
-                          'flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-[13px]',
-                          i === index ? 'bg-overlay text-ink' : 'text-ink-muted',
-                        )}
-                      >
-                        {a.title}
-                        {a.shortcut && (
-                          <span className="font-mono text-2xs text-ink-faint">{a.shortcut}</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>,
-    document.body,
+          {rows.length === 0 && (
+            <p className="px-4 py-6 text-sm text-ink-muted">
+              No command matches. Paste coordinates to go to a place.
+            </p>
+          )}
+          {rows.map((a, i) => {
+            const heading = a.group !== group && (group = a.group);
+            return (
+              <div key={a.id}>
+                {heading && (
+                  <div className="px-4 pb-1 pt-2.5 text-xs text-ink-faint">{heading}</div>
+                )}
+                <button
+                  type="button"
+                  id={`palette-${a.id}`}
+                  role="option"
+                  aria-selected={i === index}
+                  tabIndex={-1}
+                  data-active={i === index}
+                  onPointerMove={() => setIndex(i)}
+                  onClick={() => run(a)}
+                  className={cn(
+                    'relative flex w-full items-center gap-2 px-4 py-1.5 text-left text-sm',
+                    i === index
+                      ? 'bg-overlay text-ink before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-accent'
+                      : 'text-ink-muted',
+                  )}
+                >
+                  {a.id === 'find-place' && <MapPin size={14} className="shrink-0" />}
+                  <span className="min-w-0 flex-1 truncate">{a.title}</span>
+                  {a.shortcut && (
+                    <kbd className="shrink-0 font-mono text-2xs text-ink-faint">{a.shortcut}</kbd>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
   );
 }

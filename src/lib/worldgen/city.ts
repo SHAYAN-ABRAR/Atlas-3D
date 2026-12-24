@@ -8,12 +8,16 @@ import type {
   RoadSegment,
   WorldState,
 } from '@/types/world';
+import { CURB_WIDTH, SIDEWALK_WIDTH } from './grading';
+import { placeBuildings, placeStreets } from './place';
 import { vectorizeRoads } from './roads';
-import { buildJunctionNetwork } from './road-network';
+import { buildJunctionNetwork, buildSharedNodeNetwork } from './road-network';
 
 export interface CityGenResult {
   roads: RoadSegment[];
   polylines: RoadPolyline[];
+  /** Whole streets before junctions cut them, for grading the terrain. */
+  centerlines?: RoadPolyline[];
   junctions: RoadJunction[];
   buildings: BuildingInstance[];
 }
@@ -21,6 +25,10 @@ export interface CityGenResult {
 type Sampler = (x: number, z: number) => number;
 
 const BASE_ROAD_WIDTH = 6.2;
+/** Curb radius at street corners. */
+const CORNER_RADIUS = 3;
+/** Styles whose streets are packed earth: no curbs, markings or motor traffic. */
+export const UNPAVED_STYLES: ReadonlySet<string> = new Set(['medieval', 'nordic']);
 
 /** Flattens polylines into the segment list used for grading and clearance. */
 function polylinesToSegments(polylines: RoadPolyline[]): RoadSegment[] {
@@ -46,6 +54,20 @@ export function generateCity(
 
   const rng = mulberry32(world.seed ^ 0x2c1b3c6d);
   const analysis = world.map.enabled ? world.map.analysis : null;
+  const paved = !UNPAVED_STYLES.has(world.city.style);
+  const corner = paved ? CORNER_RADIUS : undefined;
+  if (analysis?.geo) {
+    const buildings = placeBuildings(world, analysis, sampler, size);
+    const centerlines = placeStreets(world, analysis, buildings, size);
+    const net = buildSharedNodeNetwork(centerlines, corner);
+    return {
+      roads: polylinesToSegments(centerlines.filter((line) => !line.deck)),
+      polylines: net.ribbons,
+      centerlines,
+      junctions: net.junctions,
+      buildings,
+    };
+  }
   const result = analysis
     ? generateFromMap(world, sampler, waterLevel, size, rng)
     : world.city.layout === 'grid'
@@ -55,17 +77,23 @@ export function generateCity(
   // split and trimmed at every meeting point, junction polygons fill the
   // gaps exactly. `roads` keeps the untrimmed segments so terrain grading
   // and clearance still cover the full corridors, junctions included.
-  const net = buildJunctionNetwork(result.polylines);
+  const net = buildJunctionNetwork(result.polylines, corner);
+  result.centerlines = result.polylines;
   result.polylines = net.ribbons;
   result.junctions = net.junctions;
   // Lots from independent rings/frontages must also clear every crossing street.
+  const margin = paved && world.roads.sidewalks ? CURB_WIDTH + SIDEWALK_WIDTH + 0.2 : 0.8;
   result.buildings = result.buildings.filter(
-    (building) => !result.roads.some((road) => roadIntersectsLot(building, road)),
+    (building) => !result.roads.some((road) => roadIntersectsLot(building, road, margin)),
   );
   return result;
 }
 
-export function roadIntersectsLot(building: BuildingInstance, road: RoadSegment): boolean {
+export function roadIntersectsLot(
+  building: BuildingInstance,
+  road: RoadSegment,
+  margin = 0.8,
+): boolean {
   const c = Math.cos(building.rotation),
     s = Math.sin(building.rotation);
   const local = (x: number, z: number): [number, number] => [
@@ -74,7 +102,7 @@ export function roadIntersectsLot(building: BuildingInstance, road: RoadSegment)
   ];
   const a = local(road.ax, road.az),
     b = local(road.bx, road.bz);
-  const half = [building.w / 2 + road.width / 2 + 0.8, building.d / 2 + road.width / 2 + 0.8];
+  const half = [building.w / 2 + road.width / 2 + margin, building.d / 2 + road.width / 2 + margin];
   let enter = 0,
     exit = 1;
   for (let axis = 0; axis < 2; axis++) {
@@ -165,19 +193,21 @@ function generateGrid(
 
   const lines: number[] = [];
   for (let p = -R; p <= R + 0.01; p += spacing) lines.push(p);
+  // Streets end at the outermost crossing, which closes the district's edge.
+  const far = lines.length > 1 ? lines[lines.length - 1] : R;
 
   for (const p of lines) {
     polylines.push({
       pts: [
         [p, -R],
-        [p, R],
+        [p, far],
       ],
       width: roadW,
     });
     polylines.push({
       pts: [
         [-R, p],
-        [R, p],
+        [far, p],
       ],
       width: roadW,
     });
@@ -204,7 +234,12 @@ function generateGrid(
           if (rng() > p) continue;
           const y = suitable(sampler, waterLevel, cx, cz);
           if (y === null) continue;
-          buildings.push(makeBuilding(world, rng, cx, cz, y, 0, 1 - r, pitch - 2));
+          // Entrances face the nearest side of the block.
+          const ox = cx - (lines[bi] + spacing / 2);
+          const oz = cz - (lines[bj] + spacing / 2);
+          const facing =
+            Math.abs(ox) > Math.abs(oz) ? (Math.sign(ox) * Math.PI) / 2 : oz < 0 ? Math.PI : 0;
+          buildings.push(makeBuilding(world, rng, cx, cz, y, facing, 1 - r, pitch - 2));
         }
       }
     }
@@ -224,29 +259,17 @@ function generateRadial(
   rng: Rng,
 ): CityGenResult {
   const polylines: RoadPolyline[] = [];
-  const buildings: BuildingInstance[] = [];
   const organic = world.city.layout === 'organic';
+  const medieval = world.city.style === 'medieval';
   const R = (world.city.extent * size) / 2;
   const roadW = BASE_ROAD_WIDTH * world.roads.widthScale;
   const ringSpacing = lerp(40, 26, world.city.density);
-  const styleDef = BUILDING_STYLES[world.city.style];
+  // The first ring circles a square big enough for a keep where there is one.
+  const inner = Math.max(ringSpacing * 0.8, medieval ? 25 : 0);
 
-  // Spokes
-  const spokes = organic ? 5 + Math.floor(rng() * 3) : 8 + Math.floor(rng() * 4);
-  const spokeOffset = rng() * Math.PI;
-  for (let sIdx = 0; sIdx < spokes; sIdx++) {
-    const a = spokeOffset + (sIdx / spokes) * Math.PI * 2 + (organic ? (rng() - 0.5) * 0.4 : 0);
-    polylines.push({
-      pts: [
-        [Math.cos(a) * ringSpacing * 0.35, Math.sin(a) * ringSpacing * 0.35],
-        [Math.cos(a) * R, Math.sin(a) * R],
-      ],
-      width: roadW,
-    });
-  }
-
-  // Rings (whole loops as one polyline) with lots on both sides
-  for (let r = ringSpacing * 0.8; r <= R; r += ringSpacing) {
+  // Rings, each whole loop as one polyline.
+  const rings: number[] = [];
+  for (let r = inner; r <= R || !rings.length; r += ringSpacing) {
     const segs = Math.max(12, Math.round((Math.PI * 2 * r) / 16));
     const wobble = organic ? 0.08 : 0.015;
     const phase = rng() * Math.PI * 2;
@@ -254,63 +277,178 @@ function generateRadial(
     for (let i = 0; i <= segs; i++) {
       const a = (i / segs) * Math.PI * 2;
       const rr = r * (1 + Math.sin(a * 3 + phase) * wobble);
-      const px = Math.cos(a) * rr;
-      const pz = Math.sin(a) * rr;
-      ringPts.push([px, pz]);
-
-      // Lots flanking the ring
-      if (i < segs && i % 2 === 0) {
-        const centrality = 1 - r / R;
-        for (const side of [-1, 1]) {
-          if (rng() > world.city.density * (1.1 - (r / R) * 0.5)) continue;
-          const off = side * (roadW / 2 + 2 + styleDef.maxFootprint * 0.55);
-          const bx = Math.cos(a) * (rr + off) + (organic ? (rng() - 0.5) * 4 : 0);
-          const bz = Math.sin(a) * (rr + off) + (organic ? (rng() - 0.5) * 4 : 0);
-          const y = suitable(sampler, waterLevel, bx, bz);
-          if (y === null) continue;
-          const rot = a + Math.PI / 2 + (organic ? (rng() - 0.5) * 0.5 : 0);
-          buildings.push(
-            makeBuilding(world, rng, bx, bz, y, rot, centrality, styleDef.maxFootprint + 2),
-          );
-        }
-      }
+      ringPts.push([Math.cos(a) * rr, Math.sin(a) * rr]);
     }
     polylines.push({ pts: ringPts, width: roadW });
+    rings.push(r);
   }
 
-  // A keep at the heart of medieval towns.
-  if (world.city.style === 'medieval') {
-    const y = suitable(sampler, waterLevel, 0, 0);
-    if (y !== null) {
+  // Spokes run from the square to the outermost ring and stop there.
+  const spokes = organic ? 5 + Math.floor(rng() * 3) : 8 + Math.floor(rng() * 4);
+  const spokeOffset = rng() * Math.PI;
+  const onRing = (ring: RoadPolyline, a: number): number => {
+    // Distance from the centre to the ring along one direction.
+    const [dx, dz] = [Math.cos(a), Math.sin(a)];
+    for (let i = 1; i < ring.pts.length; i++) {
+      const [ax, az] = ring.pts[i - 1];
+      const [ex, ez] = [ring.pts[i][0] - ax, ring.pts[i][1] - az];
+      const det = dz * ex - dx * ez;
+      if (Math.abs(det) < 1e-9) continue;
+      const t = (az * ex - ax * ez) / det;
+      const u = (az * dx - ax * dz) / det;
+      if (t > 0 && u >= -1e-6 && u <= 1 + 1e-6) return t;
+    }
+    return Math.hypot(...ring.pts[0]);
+  };
+  if (rings.length > 1)
+    for (let sIdx = 0; sIdx < spokes; sIdx++) {
+      const a = spokeOffset + (sIdx / spokes) * Math.PI * 2 + (organic ? (rng() - 0.5) * 0.4 : 0);
+      const from = onRing(polylines[0], a);
+      const to = onRing(polylines[rings.length - 1], a);
+      polylines.push({
+        pts: [
+          [Math.cos(a) * from, Math.sin(a) * from],
+          [Math.cos(a) * to, Math.sin(a) * to],
+        ],
+        width: roadW,
+      });
+    }
+
+  const buildings: BuildingInstance[] = [];
+  const centre = suitable(sampler, waterLevel, 0, 0);
+  if (centre !== null && medieval) {
+    // A keep and its four towers at the heart of medieval towns.
+    buildings.push({
+      x: 0,
+      z: 0,
+      w: 17,
+      d: 17,
+      h: 26,
+      rotation: spokeOffset,
+      y: centre,
+      colorIndex: 2,
+      hasRoof: true,
+    });
+    for (let t = 0; t < 4; t++) {
+      const a = spokeOffset + (t / 4) * Math.PI * 2 + Math.PI / 4;
       buildings.push({
-        x: 0,
-        z: 0,
-        w: 17,
-        d: 17,
-        h: 26,
+        x: Math.cos(a) * 14,
+        z: Math.sin(a) * 14,
+        w: 6,
+        d: 6,
+        h: 32,
         rotation: spokeOffset,
-        y,
-        colorIndex: 2,
+        y: centre,
+        colorIndex: 4,
         hasRoof: true,
       });
-      for (let t = 0; t < 4; t++) {
-        const a = spokeOffset + (t / 4) * Math.PI * 2 + Math.PI / 4;
-        buildings.push({
-          x: Math.cos(a) * 14,
-          z: Math.sin(a) * 14,
-          w: 6,
-          d: 6,
-          h: 32,
-          rotation: spokeOffset,
-          y,
-          colorIndex: 4,
-          hasRoof: true,
-        });
+    }
+  } else if (centre !== null) {
+    const room = (inner * 0.92 - roadW / 2 - 4) * Math.SQRT2;
+    buildings.push(makeBuilding(world, rng, 0, 0, centre, spokeOffset, 1, Math.min(room, 20)));
+  }
+  buildings.push(...streetLots(world, rng, sampler, waterLevel, polylines, buildings, R, organic));
+  return { roads: polylinesToSegments(polylines), polylines, junctions: [], buildings };
+}
+
+/** Whether two lots, each turned its own way, come closer than `gap`. */
+function lotsOverlap(a: BuildingInstance, b: BuildingInstance, gap: number): boolean {
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  const far = (Math.hypot(a.w, a.d) + Math.hypot(b.w, b.d)) / 2 + gap;
+  if (dx * dx + dz * dz > far * far) return false;
+  for (const turn of [a.rotation, a.rotation + Math.PI / 2, b.rotation, b.rotation + Math.PI / 2]) {
+    const c = Math.cos(turn);
+    const s = -Math.sin(turn);
+    const reach = [a, b].reduce(
+      (sum, lot) =>
+        sum +
+        (Math.abs(Math.cos(lot.rotation - turn)) * lot.w +
+          Math.abs(Math.sin(lot.rotation - turn)) * lot.d) /
+          2,
+      gap,
+    );
+    if (Math.abs(dx * c + dz * s) >= reach) return false;
+  }
+  return true;
+}
+
+/**
+ * Rows of houses along both sides of every street, facing it. Where a full
+ * lot does not fit between streets, a smaller one takes its place.
+ */
+function streetLots(
+  world: WorldState,
+  rng: Rng,
+  sampler: Sampler,
+  waterLevel: number,
+  polylines: RoadPolyline[],
+  standing: BuildingInstance[],
+  R: number,
+  organic: boolean,
+): BuildingInstance[] {
+  const style = BUILDING_STYLES[world.city.style];
+  const roads = polylinesToSegments(polylines);
+  const paved = !UNPAVED_STYLES.has(world.city.style);
+  const walk = paved && world.roads.sidewalks ? CURB_WIDTH + SIDEWALK_WIDTH + 0.3 : 0.9;
+  const gap = 2.4;
+  const placed: BuildingInstance[] = [];
+  for (const { pts, width } of polylines) {
+    for (const side of [-1, 1]) {
+      // Distance along the street where the next lot may start.
+      let next = rng() * 6;
+      let along = 0;
+      for (let i = 1; i < pts.length; i++) {
+        const [ax, az] = pts[i - 1];
+        const len = Math.hypot(pts[i][0] - ax, pts[i][1] - az);
+        if (len < 1e-6) continue;
+        const [tx, tz] = [(pts[i][0] - ax) / len, (pts[i][1] - az) / len];
+        for (; next <= along + len; next += 3) {
+          const s = next - along;
+          const [px, pz] = [ax + tx * s, az + tz * s];
+          const r = Math.hypot(px, pz) / R;
+          const rotation =
+            Math.atan2(-tz, tx) + (side > 0 ? Math.PI : 0) + (organic ? (rng() - 0.5) * 0.16 : 0);
+          const lot = makeBuilding(
+            world,
+            rng,
+            0,
+            0,
+            0,
+            rotation,
+            Math.max(0, 1 - r),
+            style.maxFootprint + 2,
+          );
+          const setback = 0.6 + rng() * (organic ? 3 : 1.4);
+          if (rng() > world.city.density * 1.5 * (1.1 - r * 0.45)) {
+            next += lot.w * 0.6;
+            continue;
+          }
+          for (const shrink of [1, 0.8, 0.64]) {
+            const w = Math.max(style.minFootprint * 0.7, lot.w * shrink);
+            const d = Math.max(style.minFootprint * 0.7, lot.d * shrink);
+            const off = (width / 2 + walk + setback + d / 2) * side;
+            const x = px - tz * off;
+            const z = pz + tx * off;
+            const y = suitable(sampler, waterLevel, x, z);
+            const candidate = { ...lot, x, z, w, d, y: y ?? 0 };
+            if (
+              y === null ||
+              roads.some((road) => roadIntersectsLot(candidate, road, walk)) ||
+              standing.some((b) => lotsOverlap(candidate, b, 3)) ||
+              placed.some((b) => lotsOverlap(candidate, b, gap))
+            )
+              continue;
+            placed.push(candidate);
+            next += w + gap - 3;
+            break;
+          }
+        }
+        along += len;
       }
     }
   }
-
-  return { roads: polylinesToSegments(polylines), polylines, junctions: [], buildings };
+  return placed;
 }
 
 /* ------------------------------------------------------------------ */
@@ -417,7 +555,8 @@ function generateFromMap(
           lots.push({
             x: cx,
             z: cz,
-            rotation: Math.atan2(tz, tx),
+            // Walls run along the street; the entrance side looks at it.
+            rotation: Math.atan2(-tz, tx) + (side > 0 ? Math.PI : 0),
             limit: pitch - 2.5,
             ...frontage(d01),
           });

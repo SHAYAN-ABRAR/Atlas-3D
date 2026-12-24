@@ -41,6 +41,20 @@ function mergeWorld(world: WorldState, patch: WorldPatch): WorldState {
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
+/**
+ * Copies a world for history. Its map analysis is shared: nothing edits one in
+ * place, and a real city's footprints run to megabytes per copy.
+ */
+function snapshot(world: WorldState): WorldState {
+  const copy = clone({ ...world, map: { ...world.map, analysis: null } });
+  return { ...copy, map: { ...copy.map, analysis: world.map.analysis } };
+}
+
+const sameWorld = (a: WorldState, b: WorldState) =>
+  a.map.analysis === b.map.analysis &&
+  JSON.stringify({ ...a, map: { ...a.map, analysis: null } }) ===
+    JSON.stringify({ ...b, map: { ...b.map, analysis: null } });
+
 interface ProjectStore {
   projectId: string | null;
   name: string;
@@ -74,7 +88,12 @@ interface ProjectStore {
 const MAX_HISTORY = 60;
 const MAX_LOGS = 250;
 
+/** The world as it was when a slider got focus; compared when it lets go. */
 let pendingSnapshot: WorldState | null = null;
+/** An edit recorded on its own must not be counted again by a waiting slider. */
+const rebase = (world: WorldState) => {
+  if (pendingSnapshot) pendingSnapshot = snapshot(world);
+};
 
 export const useProjectStore = create<ProjectStore>()((set, get) => ({
   projectId: null,
@@ -131,11 +150,12 @@ export const useProjectStore = create<ProjectStore>()((set, get) => ({
     const { world, past } = get();
     const commit = options?.commit !== false;
     const next = mergeWorld(world, patch);
+    if (commit) rebase(next);
     set({
       world: next,
       dirty: true,
       past: commit
-        ? [...past.slice(-MAX_HISTORY + 1), { label, world: clone(world), at: Date.now() }]
+        ? [...past.slice(-MAX_HISTORY + 1), { label, world: snapshot(world), at: Date.now() }]
         : past,
       future: commit ? [] : get().future,
     });
@@ -143,28 +163,29 @@ export const useProjectStore = create<ProjectStore>()((set, get) => ({
 
   setWorld: (world, label) => {
     const prev = get();
+    rebase(world);
     set({
-      world: clone(world),
+      world: snapshot(world),
       dirty: true,
       past: [
         ...prev.past.slice(-MAX_HISTORY + 1),
-        { label, world: clone(prev.world), at: Date.now() },
+        { label, world: snapshot(prev.world), at: Date.now() },
       ],
       future: [],
     });
   },
 
   beginTransient: () => {
-    pendingSnapshot = clone(get().world);
+    pendingSnapshot = snapshot(get().world);
   },
 
   endTransient: (label) => {
     if (!pendingSnapshot) return;
-    const snapshot = pendingSnapshot;
+    const before = pendingSnapshot;
     pendingSnapshot = null;
-    if (JSON.stringify(snapshot) === JSON.stringify(get().world)) return;
+    if (sameWorld(before, get().world)) return;
     set((s) => ({
-      past: [...s.past.slice(-MAX_HISTORY + 1), { label, world: snapshot, at: Date.now() }],
+      past: [...s.past.slice(-MAX_HISTORY + 1), { label, world: before, at: Date.now() }],
       future: [],
     }));
   },
@@ -173,31 +194,33 @@ export const useProjectStore = create<ProjectStore>()((set, get) => ({
     const { past, future, world } = get();
     if (past.length === 0) return;
     const entry = past[past.length - 1];
+    rebase(entry.world);
     set({
       world: entry.world,
       past: past.slice(0, -1),
-      future: [{ label: entry.label, world: clone(world), at: Date.now() }, ...future].slice(
+      future: [{ label: entry.label, world: snapshot(world), at: Date.now() }, ...future].slice(
         0,
         MAX_HISTORY,
       ),
       dirty: true,
     });
-    get().log('info', `Undo — ${entry.label}`);
+    get().log('info', `Undo: ${entry.label}`);
   },
 
   redo: () => {
     const { past, future, world } = get();
     if (future.length === 0) return;
     const entry = future[0];
+    rebase(entry.world);
     set({
       world: entry.world,
       future: future.slice(1),
-      past: [...past, { label: entry.label, world: clone(world), at: Date.now() }].slice(
+      past: [...past, { label: entry.label, world: snapshot(world), at: Date.now() }].slice(
         -MAX_HISTORY,
       ),
       dirty: true,
     });
-    get().log('info', `Redo — ${entry.label}`);
+    get().log('info', `Redo: ${entry.label}`);
   },
 
   jumpTo: (index) => {

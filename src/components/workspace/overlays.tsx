@@ -7,130 +7,139 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { SelectField } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { SHORTCUT_GROUPS } from '@/config/shortcuts';
 import { HOSTED_ASSISTANT_URL, OLLAMA_DEFAULT_MODEL, OLLAMA_DEFAULT_URL } from '@/config/constants';
+import { SHORTCUT_GROUPS } from '@/config/shortcuts';
 import { useChatStore } from '@/stores/chat-store';
 import { useUIStore, type Theme } from '@/stores/ui-store';
 
 export function ShortcutsOverlay() {
   const open = useUIStore((s) => s.shortcutsOpen);
-  const set = useUIStore((s) => s.set);
+  const { set } = useUIStore.getState();
   return (
-    <Dialog open={open} onClose={() => set({ shortcutsOpen: false })} title="Keyboard shortcuts" width="max-w-2xl">
-      <div className="grid grid-cols-1 gap-x-8 gap-y-5 sm:grid-cols-2">
+    <Dialog
+      open={open}
+      onClose={() => set({ shortcutsOpen: false })}
+      title="Keyboard shortcuts"
+      className="sm:max-w-2xl"
+    >
+      <div className="grid grid-cols-1 gap-x-10 gap-y-6 p-5 sm:grid-cols-2">
         {SHORTCUT_GROUPS.map((group) => (
-          <div key={group.title}>
-            <div className="mb-2 text-2xs font-medium uppercase tracking-wider text-ink-faint">
+          <section key={group.title}>
+            <h3 className="border-b border-line pb-1.5 text-sm font-semibold text-ink">
               {group.title}
-            </div>
-            <div className="space-y-1.5">
+            </h3>
+            <dl>
               {group.items.map((item) => (
-                <div key={item.label} className="flex items-center justify-between gap-4">
-                  <span className="text-xs text-ink-muted">{item.label}</span>
-                  <span className="flex gap-1">
+                <div key={item.label} className="flex h-8 items-center justify-between gap-4">
+                  <dt className="text-sm text-ink-muted">{item.label}</dt>
+                  <dd className="flex gap-1">
                     {item.keys.split(' ').map((k, i) => (
                       <Kbd key={i}>{k}</Kbd>
                     ))}
-                  </span>
+                  </dd>
                 </div>
               ))}
-            </div>
-          </div>
+            </dl>
+          </section>
         ))}
       </div>
     </Dialog>
   );
 }
 
-export function SettingsDialog() {
-  const ui = useUIStore();
+function AssistantSettings() {
+  const ollamaUrl = useUIStore((s) => s.ollamaUrl);
+  const ollamaModel = useUIStore((s) => s.ollamaModel);
+  const { set } = useUIStore.getState();
   const checkStatus = useChatStore((s) => s.checkStatus);
   const status = useChatStore((s) => s.status);
-  const endpoint = useChatStore((s) => s.endpoint);
-  const hosted = endpoint === HOSTED_ASSISTANT_URL;
+  const hosted = useChatStore((s) => s.endpoint) === HOSTED_ASSISTANT_URL;
   const [testing, setTesting] = useState(false);
+  const command = `ollama run ${ollamaModel || OLLAMA_DEFAULT_MODEL}`;
 
   return (
-    <Dialog open={ui.settingsOpen} onClose={() => ui.set({ settingsOpen: false })} title="Settings">
-      <div className="space-y-5">
+    <section className="space-y-3 border-t border-line pt-4">
+      <h3 className="text-sm font-semibold text-ink">Assistant</h3>
+      <label className="block">
+        <span className="mb-1 block text-xs text-ink-muted">Server address</span>
+        <Input
+          value={ollamaUrl}
+          placeholder={OLLAMA_DEFAULT_URL}
+          spellCheck={false}
+          onChange={(e) => set({ ollamaUrl: e.target.value })}
+        />
+      </label>
+      <label className="block">
+        <span className="mb-1 block text-xs text-ink-muted">Model</span>
+        <Input
+          value={ollamaModel}
+          placeholder={OLLAMA_DEFAULT_MODEL}
+          spellCheck={false}
+          onChange={(e) => set({ ollamaModel: e.target.value })}
+        />
+      </label>
+      <div className="flex items-center gap-3">
+        <Button
+          disabled={testing}
+          onClick={async () => {
+            setTesting(true);
+            await checkStatus();
+            setTesting(false);
+          }}
+        >
+          {testing ? 'Testing' : 'Test connection'}
+        </Button>
+        <span className="text-xs text-ink-muted" role="status">
+          {status === 'online' && (
+            <span className="text-ok">
+              {hosted ? 'Connected to the hosted assistant' : 'Connected to Ollama'}
+            </span>
+          )}
+          {status === 'offline' && (
+            <span className="text-warn">No answer. Common requests still work without it.</span>
+          )}
+          {status === 'model-missing' && (
+            <span className="text-warn">Connected, but this model is not there</span>
+          )}
+          {status === 'unknown' && 'Not tested yet'}
+        </span>
+      </div>
+      <p className="text-xs text-ink-muted">
+        {hosted
+          ? 'This site provides the assistant, so there is nothing to set up. To keep every message on your own machine, run Ollama and enter its address above:'
+          : 'With Ollama running on this machine, messages stay here unless you choose one of its cloud models. Start it with:'}{' '}
+        <code className="break-all rounded bg-raised px-1 py-0.5 font-mono text-2xs text-ink">
+          {command}
+        </code>
+      </p>
+    </section>
+  );
+}
+
+export function SettingsDialog() {
+  const open = useUIStore((s) => s.settingsOpen);
+  const theme = useUIStore((s) => s.theme);
+  const autoQuality = useUIStore((s) => s.autoQuality);
+  const { set, setTheme } = useUIStore.getState();
+
+  return (
+    <Dialog open={open} onClose={() => set({ settingsOpen: false })} title="Settings">
+      <div className="space-y-4 p-4">
         <SelectField<Theme>
-          label="Appearance"
-          value={ui.theme}
+          label="Theme"
+          value={theme}
           options={[
             { value: 'dark', label: 'Dark' },
             { value: 'light', label: 'Light' },
           ]}
-          onChange={(v) => ui.setTheme(v)}
+          onChange={setTheme}
         />
-
-        <div className="space-y-2.5">
-          <div className="text-2xs font-medium uppercase tracking-wider text-ink-faint">
-            AI assistant
-          </div>
-          <div>
-            <div className="mb-1 text-xs text-ink-muted">Endpoint</div>
-            <Input
-              value={ui.ollamaUrl}
-              placeholder={OLLAMA_DEFAULT_URL}
-              onChange={(e) => ui.set({ ollamaUrl: e.target.value })}
-            />
-          </div>
-          <div>
-            <div className="mb-1 text-xs text-ink-muted">Model</div>
-            <Input
-              value={ui.ollamaModel}
-              placeholder={OLLAMA_DEFAULT_MODEL}
-              onChange={(e) => ui.set({ ollamaModel: e.target.value })}
-            />
-          </div>
-          <div className="flex items-center gap-2.5">
-            <Button
-              size="sm"
-              disabled={testing}
-              onClick={async () => {
-                setTesting(true);
-                await checkStatus();
-                setTesting(false);
-              }}
-            >
-              {testing ? 'Testing…' : 'Test connection'}
-            </Button>
-            <span className="text-xs text-ink-faint">
-              {status === 'online' && (
-                <span className="text-ok">
-                  {hosted ? 'Connected — hosted assistant' : 'Connected — local Ollama'}
-                </span>
-              )}
-              {status === 'offline' && <span className="text-warn">Not reachable — offline interpreter active</span>}
-              {status === 'model-missing' && (
-                <span className="text-warn">Reachable, but pull the model first</span>
-              )}
-              {status === 'unknown' && 'Not tested yet'}
-            </span>
-          </div>
-          <p className="text-2xs leading-relaxed text-ink-faint">
-            {hosted ? (
-              <>This site provides a hosted assistant, so chat works without any setup. To keep everything on your machine instead, run{' '}
-              <code className="rounded bg-surface px-1 py-px font-mono">ollama run {ui.ollamaModel || OLLAMA_DEFAULT_MODEL}</code>{' '}
-              and point the endpoint at it.</>
-            ) : (
-              <>Run <code className="rounded bg-surface px-1 py-px font-mono">ollama run {ui.ollamaModel || OLLAMA_DEFAULT_MODEL}</code>{' '}
-              in a terminal. Everything stays on this machine — no cloud storage, no accounts.</>
-            )}
-          </p>
-        </div>
-
-        <div className="space-y-2.5">
-          <div className="text-2xs font-medium uppercase tracking-wider text-ink-faint">Motion</div>
-          <Switch
-            label="Auto-degrade quality on low FPS"
-            checked={ui.autoQuality}
-            onChange={(v) => ui.set({ autoQuality: v })}
-          />
-          <p className="text-2xs leading-relaxed text-ink-faint">
-            Atlas 3D also honors your OS “reduce motion” preference for interface animation.
-          </p>
-        </div>
+        <Switch
+          label="Lower the quality when frames get slow"
+          checked={autoQuality}
+          onChange={(v) => set({ autoQuality: v })}
+        />
+        <AssistantSettings />
       </div>
     </Dialog>
   );

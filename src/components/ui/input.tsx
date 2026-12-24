@@ -1,6 +1,6 @@
 'use client';
 
-import { forwardRef, type InputHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { forwardRef, type InputHTMLAttributes } from 'react';
 import { cn } from '@/lib/utils';
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(
@@ -9,8 +9,8 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
       <input
         ref={ref}
         className={cn(
-          'h-8 w-full rounded border border-line bg-surface px-2.5 text-[13px] text-ink placeholder:text-ink-faint',
-          'outline-none transition-colors focus:border-accent/60 focus:ring-2 focus:ring-accent/25',
+          'h-8 w-full rounded border border-line-strong bg-raised px-2.5 text-sm text-ink transition-colors',
+          'placeholder:text-ink-faint hover:bg-overlay focus:bg-raised',
           className,
         )}
         {...props}
@@ -18,20 +18,3 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
     );
   },
 );
-
-export const Textarea = forwardRef<
-  HTMLTextAreaElement,
-  TextareaHTMLAttributes<HTMLTextAreaElement>
->(function Textarea({ className, ...props }, ref) {
-  return (
-    <textarea
-      ref={ref}
-      className={cn(
-        'w-full resize-none rounded border border-line bg-surface px-2.5 py-2 text-[13px] leading-relaxed text-ink placeholder:text-ink-faint',
-        'outline-none transition-colors focus:border-accent/60 focus:ring-2 focus:ring-accent/25',
-        className,
-      )}
-      {...props}
-    />
-  );
-});

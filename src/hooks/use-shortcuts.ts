@@ -55,14 +55,16 @@ export function useShortcuts() {
         return;
       }
 
+      // Dialogs and menus close themselves; what is left is a panel over the scene.
       if (e.key === 'Escape') {
-        if (ui.paletteOpen || ui.shortcutsOpen || ui.settingsOpen) {
-          ui.set({ paletteOpen: false, shortcutsOpen: false, settingsOpen: false });
-        }
+        if (ui.sheet) ui.set({ sheet: null });
         return;
       }
 
       if (isTyping(e)) return;
+      // While a dialog is open, single keys belong to it.
+      if (ui.paletteOpen || ui.settingsOpen || ui.placeOpen || (ui.shortcutsOpen && e.key !== '?'))
+        return;
 
       switch (e.key) {
         case '1':
@@ -73,6 +75,11 @@ export function useShortcuts() {
           break;
         case '3':
           ui.set({ cameraMode: 'fly' });
+          break;
+        case 'l':
+          // The dialog focuses its search field, which must not receive this key.
+          e.preventDefault();
+          ui.set({ placeOpen: true, placeQuery: '' });
           break;
         case 'g':
         case 'G':

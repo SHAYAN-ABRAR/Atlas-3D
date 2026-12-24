@@ -6,6 +6,11 @@ import type { WorldState } from '@/types/world';
 export interface HeightfieldResult {
   heights: Float32Array;
   waterLevel: number;
+  waterAt: (x: number, z: number) => number;
+  /** Ground past the world's edge. */
+  apronAt: (x: number, z: number) => number;
+  /** Metres above sea level at y = 0. */
+  seaLevelOffset: number;
 }
 
 const smoothstep = (e0: number, e1: number, x: number) => {
@@ -35,89 +40,97 @@ export function makeSampler(heights: Float32Array, res: number, size: number) {
   };
 }
 
-export function buildHeightfield(world: WorldState, res: number, size: number): HeightfieldResult {
+/**
+ * Raw terrain for a style, defined everywhere: u and v run -0.5..0.5 across
+ * the world and keep going past its edge, where the horizon uses them.
+ */
+export function terrainFunction(world: WorldState): (u: number, v: number) => number {
   const { terrain } = world;
   const amp = Math.max(1, terrain.amplitude);
   const noise = new SimplexNoise(world.seed);
   const warp = new SimplexNoise(world.seed ^ 0x9e3779b9);
-  const heights = new Float32Array(res * res);
-  const half = size / 2;
   const baseScale = 2.6 * terrain.frequency;
   const octaves = clamp(Math.round(terrain.octaves), 1, 8);
-  const waterLevel = amp * clamp(terrain.waterLevel, 0, 0.95);
 
+  return (u, v) => {
+    const r = Math.sqrt(u * u + v * v) * 2; // 0 center, ~1.41 corner
+    let h01 = 0; // normalized 0..1 before amplitude
+    switch (terrain.style) {
+      case 'flat':
+        h01 = 0.3 + 0.08 * noise.fbm(u * baseScale, v * baseScale, 3);
+        break;
+      case 'plains':
+        h01 = 0.32 + 0.16 * noise.fbm(u * baseScale, v * baseScale, octaves);
+        break;
+      case 'rolling': {
+        const f = noise.fbm(u * baseScale, v * baseScale, octaves);
+        h01 = 0.38 + 0.3 * f;
+        break;
+      }
+      case 'mountains': {
+        const wx = 0.7 * warp.fbm(u * 2 + 13.7, v * 2, 3);
+        const wz = 0.7 * warp.fbm(u * 2, v * 2 + 41.3, 3);
+        const ridge = noise.ridged((u + wx * 0.12) * baseScale, (v + wz * 0.12) * baseScale, octaves);
+        const mask = 0.5 + 0.5 * noise.fbm(u * 1.4 + 7, v * 1.4 - 3, 3);
+        h01 = 0.1 + Math.pow(ridge, 1.6) * (0.35 + 0.65 * mask);
+        break;
+      }
+      case 'islands': {
+        const f = 0.5 + 0.5 * noise.fbm(u * baseScale * 1.3, v * baseScale * 1.3, octaves);
+        const falloff = smoothstep(1.15, 0.35, r);
+        h01 = Math.pow(f, 1.3) * falloff;
+        break;
+      }
+      case 'canyon': {
+        const f = 0.5 + 0.5 * noise.fbm(u * baseScale, v * baseScale, octaves);
+        const t = f * 3.2;
+        const step = Math.floor(t);
+        const frac = t - step;
+        h01 = (step + smoothstep(0.55, 0.95, frac)) / 3.2;
+        break;
+      }
+    }
+    return h01 * amp;
+  };
+}
+
+export function buildHeightfield(world: WorldState, res: number, size: number): HeightfieldResult {
+  const amp = Math.max(1, world.terrain.amplitude);
+  const raw = terrainFunction(world);
+  const heights = new Float32Array(res * res);
+  const waterLevel = amp * clamp(world.terrain.waterLevel, 0, 0.95);
   const analysis = world.map.enabled ? world.map.analysis : null;
 
-  for (let iz = 0; iz < res; iz++) {
-    for (let ix = 0; ix < res; ix++) {
-      // Normalized coords in [-0.5, 0.5].
-      const u = ix / (res - 1) - 0.5;
-      const v = iz / (res - 1) - 0.5;
-      const r = Math.sqrt(u * u + v * v) * 2; // 0 center, ~1.41 corner
-
-      let h01: number; // normalized 0..1 before amplitude
-      switch (terrain.style) {
-        case 'flat':
-          h01 = 0.3 + 0.08 * noise.fbm(u * baseScale, v * baseScale, 3);
-          break;
-        case 'plains':
-          h01 = 0.32 + 0.16 * noise.fbm(u * baseScale, v * baseScale, octaves);
-          break;
-        case 'rolling': {
-          const f = noise.fbm(u * baseScale, v * baseScale, octaves);
-          h01 = 0.38 + 0.3 * f;
-          break;
-        }
-        case 'mountains': {
-          const wx = 0.7 * warp.fbm(u * 2 + 13.7, v * 2, 3);
-          const wz = 0.7 * warp.fbm(u * 2, v * 2 + 41.3, 3);
-          const ridge = noise.ridged((u + wx * 0.12) * baseScale, (v + wz * 0.12) * baseScale, octaves);
-          const mask = 0.5 + 0.5 * noise.fbm(u * 1.4 + 7, v * 1.4 - 3, 3);
-          h01 = 0.1 + Math.pow(ridge, 1.6) * (0.35 + 0.65 * mask);
-          break;
-        }
-        case 'islands': {
-          const f = 0.5 + 0.5 * noise.fbm(u * baseScale * 1.3, v * baseScale * 1.3, octaves);
-          const falloff = smoothstep(1.15, 0.35, r);
-          h01 = Math.pow(f, 1.3) * falloff;
-          break;
-        }
-        case 'canyon': {
-          const f = 0.5 + 0.5 * noise.fbm(u * baseScale, v * baseScale, octaves);
-          const t = f * 3.2;
-          const step = Math.floor(t);
-          const frac = t - step;
-          h01 = (step + smoothstep(0.55, 0.95, frac)) / 3.2;
-          break;
-        }
-      }
-
-      let h = h01 * amp;
-
-      // Uploaded map guidance: water cells sink, built cells settle onto a plateau.
-      if (analysis) {
-        const mx = clamp(Math.floor(((u + 0.5) * analysis.width) | 0), 0, analysis.width - 1);
-        const mz = clamp(Math.floor(((v + 0.5) * analysis.height) | 0), 0, analysis.height - 1);
-        const cls = analysis.cells[mz * analysis.width + mx];
-        if (cls === 1) {
-          h = Math.min(h, waterLevel - amp * 0.08 - 1.5);
-        } else if (cls === 3 || cls === 4) {
-          const plateau = Math.max(waterLevel + amp * 0.06 + 1, amp * 0.34);
-          h = lerp(h, plateau, 0.8);
-        } else {
-          // The map says dry ground here — terrain noise must never dip into
-          // phantom lakes the source image doesn't have.
-          h = Math.max(h, waterLevel + 0.7);
-        }
-      }
-
-      heights[iz * res + ix] = h;
+  // Uploaded map guidance: water cells sink, built cells settle onto a plateau.
+  const guided = (u: number, v: number): number => {
+    const h = raw(u, v);
+    if (!analysis) return h;
+    const mx = clamp(Math.floor((u + 0.5) * analysis.width), 0, analysis.width - 1);
+    const mz = clamp(Math.floor((v + 0.5) * analysis.height), 0, analysis.height - 1);
+    const cls = analysis.cells[mz * analysis.width + mx];
+    if (cls === 1) return Math.min(h, waterLevel - amp * 0.08 - 1.5);
+    if (cls === 3 || cls === 4) {
+      const plateau = Math.max(waterLevel + amp * 0.06 + 1, amp * 0.34);
+      return lerp(h, plateau, 0.8);
     }
-  }
+    // The map says dry ground here — terrain noise must never dip into
+    // phantom lakes the source image doesn't have.
+    return Math.max(h, waterLevel + 0.7);
+  };
+
+  for (let iz = 0; iz < res; iz++)
+    for (let ix = 0; ix < res; ix++)
+      heights[iz * res + ix] = guided(ix / (res - 1) - 0.5, iz / (res - 1) - 0.5);
 
   // Rivers are procedural flavor — an uploaded map dictates its own water.
   if (!analysis) carveRivers(world, heights, res, size, waterLevel);
-  return { heights, waterLevel };
+  return {
+    heights,
+    waterLevel,
+    waterAt: () => waterLevel,
+    apronAt: (x, z) => guided(x / size, z / size),
+    seaLevelOffset: 0,
+  };
 }
 
 /** Walks downhill from high ground, carving smooth channels until reaching water. */

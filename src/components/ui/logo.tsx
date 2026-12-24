@@ -9,7 +9,7 @@ export function Logo({ size = 20, className }: { size?: number; className?: stri
       viewBox="0 0 24 24"
       fill="none"
       aria-hidden="true"
-      className={cn('text-accent', className)}
+      className={cn('text-accent-ink', className)}
     >
       <path
         d="M12 3.5c4.7 0 8.5 3.8 8.5 8.5s-3.8 8.5-8.5 8.5S3.5 16.7 3.5 12 7.3 3.5 12 3.5Z"

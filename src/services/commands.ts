@@ -1,3 +1,4 @@
+import { LIGHTING_PRESETS } from '@/config/constants';
 import { WORLD_TEMPLATES, findTemplate } from '@/config/world-templates';
 import { emit } from '@/lib/bus';
 import { clamp } from '@/lib/utils';
@@ -32,8 +33,13 @@ export function applyCommands(commands: SceneCommand[]): CommandResult {
           if (template) {
             const patch = template.patch(world) as WorldPatch;
             patch.seed = cmd.seed ?? Math.floor(Math.random() * 2 ** 31);
+            // Rain from the last world must not fall on this one.
+            patch.effects ??= { particles: 'none' };
             if (cmd.terrainStyle) patch.terrain = { ...patch.terrain, style: cmd.terrainStyle };
             if (cmd.buildingStyle) patch.city = { ...patch.city, style: cmd.buildingStyle };
+            // An invented world replaces a real place. The place stays in the
+            // project and can be switched back on.
+            if (world.map.enabled && world.map.analysis?.geo) patch.map = { enabled: false };
             patchWorld(patch, `Generate ${template.name}`);
           } else {
             patchWorld(
@@ -103,16 +109,16 @@ export function applyCommands(commands: SceneCommand[]): CommandResult {
           if (cmd.preset) patch.lighting!.preset = cmd.preset;
           if (cmd.fog !== undefined) patch.lighting!.fog = clamp(cmd.fog, 0, 1);
           if (cmd.exposure !== undefined) patch.lighting!.exposure = clamp(cmd.exposure, 0.3, 2);
-          patchWorld(patch, `Lighting → ${cmd.preset ?? 'adjusted'}`);
+          patchWorld(patch, `Light: ${cmd.preset ? LIGHTING_PRESETS[cmd.preset].label : 'adjusted'}`);
           break;
         }
         case 'set_weather':
           if (cmd.particles)
-            patchWorld({ effects: { particles: cmd.particles } }, `Weather → ${cmd.particles}`);
+            patchWorld({ effects: { particles: cmd.particles } }, `Weather: ${cmd.particles}`);
           break;
         case 'set_materials':
           if (cmd.override)
-            patchWorld({ materials: { override: cmd.override } }, `Materials → ${cmd.override}`);
+            patchWorld({ materials: { override: cmd.override } }, `Materials: ${cmd.override}`);
           break;
         case 'camera_flythrough':
           emit('camera:flythrough');
@@ -128,7 +134,7 @@ export function applyCommands(commands: SceneCommand[]): CommandResult {
               'Optimize for mobile',
             );
           } else {
-            applied.push(`Quality → ${level}`);
+            applied.push(`Quality: ${level}`);
           }
           useProjectStore
             .getState()
@@ -164,7 +170,7 @@ export function applyCommands(commands: SceneCommand[]): CommandResult {
   if (applied.length > 0) {
     useProjectStore
       .getState()
-      .log('success', `Assistant applied: ${applied.join(' · ')}`);
+      .log('success', `Applied: ${applied.join(', ')}`);
   }
   return { applied, note };
 }

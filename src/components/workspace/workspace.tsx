@@ -1,201 +1,370 @@
 'use client';
 
-import { AnimatePresence, motion } from 'framer-motion';
 import { Leva } from 'leva';
-import { PanelBottomClose, PanelLeftClose, PanelRightClose } from 'lucide-react';
+import { X } from 'lucide-react';
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { useDropzone } from 'react-dropzone';
-import { Logo } from '@/components/ui/logo';
+import { IconButton } from '@/components/ui/button';
+import { SceneBoundary } from '@/components/ui/scene-boundary';
+import { Tabs } from '@/components/ui/tabs';
 import { buildActions } from '@/config/actions';
-import { on, viewportRuntime } from '@/lib/bus';
-import { clamp, cn } from '@/lib/utils';
 import { useAutosave } from '@/hooks/use-autosave';
+import { useGeneratedWorld } from '@/hooks/use-generated-world';
+import { useMediaQuery } from '@/hooks/use-media-query';
 import { useShortcuts } from '@/hooks/use-shortcuts';
+import { arrival, on } from '@/lib/bus';
+import { clamp, cn } from '@/lib/utils';
 import { getProject, loadLocal, putProject, saveLocal } from '@/services/db';
-import { analyzeMapImage, fileToDataUrl } from '@/services/map-analysis';
-import { readShareFile } from '@/services/share';
+import { importFile } from '@/services/map-import';
 import { useChatStore } from '@/stores/chat-store';
 import { useProjectStore } from '@/stores/project-store';
-import { useUIStore } from '@/stores/ui-store';
-import { BottomPanel } from './bottom-panel';
+import { WIDE_QUERY, useUIStore, type PanelId, type RightTab } from '@/stores/ui-store';
+import { Activity } from './activity';
+import { Assistant } from './assistant';
 import { CommandPalette } from './command-palette';
-import { LeftPanel } from './left-panel';
+import { HistoryPanel } from './history-panel';
+import { Inspector } from './inspector';
+import { LayersPanel } from './layers-panel';
 import { MiniMap } from './minimap';
+import { Notices } from './notices';
 import { SettingsDialog, ShortcutsOverlay } from './overlays';
-import { RightPanel } from './right-panel';
-import { StatusBar } from './status-bar';
+import { PlaceDialog } from './place-dialog';
+import { PlacePanel } from './place-panel';
+import { Credits, TelemetryBar } from './telemetry';
+import { PANELS, TabBar, ToolRail } from './tool-rail';
 import { TopBar } from './top-bar';
+import {
+  CameraHint,
+  NavigationControls,
+  PerformanceReadout,
+  ScaleBar,
+  TouchControls,
+  ViewportToolbar,
+} from './viewport-controls';
+import { WorldsPanel } from './worlds-panel';
+
+/**
+ * wide: panels sit beside the scene. medium: they open over it from the
+ * sides. compact: they rise from the bottom, and tabs replace the rail.
+ */
+export type Screen = 'wide' | 'medium' | 'compact';
 
 const Viewport = dynamic(() => import('@/three/viewport'), {
   ssr: false,
-  loading: () => (
-    <div className="flex h-full items-center justify-center text-xs text-ink-faint">
-      Initializing renderer…
-    </div>
-  ),
+  loading: () => <Waiting text="Starting the renderer" />,
 });
 
+function Waiting({ text }: { text: string }) {
+  return (
+    <div className="flex h-full items-center justify-center" role="status">
+      <div className="w-44">
+        <div className="atlas-progress" />
+        <p className="mt-2 text-xs text-ink-faint">{text}</p>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Panels                                                              */
 /* ------------------------------------------------------------------ */
 
-function Resizer({
-  orientation,
-  onDelta,
-  onDoubleClick,
-}: {
-  orientation: 'vertical' | 'horizontal';
-  onDelta: (d: number) => void;
-  onDoubleClick?: () => void;
-}) {
+const CONTENT: Record<PanelId, () => ReactNode> = {
+  layers: () => <LayersPanel />,
+  place: () => <PlacePanel />,
+  worlds: () => <WorldsPanel />,
+  history: () => <HistoryPanel />,
+  design: () => <Inspector />,
+  assistant: () => <Assistant />,
+};
+
+const isRight = (id: PanelId) => id === 'design' || id === 'assistant';
+
+function RightTabs({ id }: { id: RightTab }) {
+  const { openPanel } = useUIStore.getState();
   return (
-    <div
-      role="separator"
-      aria-orientation={orientation}
-      onDoubleClick={onDoubleClick}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        const el = e.currentTarget;
-        el.setPointerCapture(e.pointerId);
-        let last = orientation === 'vertical' ? e.clientX : e.clientY;
-        const move = (ev: PointerEvent) => {
-          const now = orientation === 'vertical' ? ev.clientX : ev.clientY;
-          onDelta(now - last);
-          last = now;
-        };
-        const up = () => {
-          el.removeEventListener('pointermove', move);
-          el.removeEventListener('pointerup', up);
-        };
-        el.addEventListener('pointermove', move);
-        el.addEventListener('pointerup', up);
-      }}
-      className={cn(
-        'relative z-10 shrink-0 bg-line transition-colors hover:bg-accent/60 active:bg-accent',
-        orientation === 'vertical' ? 'w-px cursor-col-resize px-0' : 'h-px cursor-row-resize',
-      )}
-      style={orientation === 'vertical' ? { paddingLeft: 3, marginLeft: -3, backgroundClip: 'content-box' } : { paddingTop: 3, marginTop: -3, backgroundClip: 'content-box' }}
+    <Tabs<RightTab>
+      label="Design and assistant"
+      className="h-full"
+      value={id}
+      onChange={openPanel}
+      tabs={[
+        { value: 'design', label: 'Design' },
+        { value: 'assistant', label: 'Assistant' },
+      ]}
     />
   );
 }
 
-/* ------------------------------------------------------------------ */
-
-function ViewportOverlays() {
-  const cameraMode = useUIStore((s) => s.cameraMode);
-  const showPerf = useUIStore((s) => s.showPerf);
-  const [tick, setTick] = useState(0);
-  const [cinematic, setCinematic] = useState(false);
-
-  useEffect(() => {
-    const id = setInterval(() => {
-      setTick((t) => t + 1);
-      setCinematic(viewportRuntime.flythrough);
-    }, 300);
-    return () => clearInterval(id);
-  }, []);
-  void tick;
-
+function Panel({ id, onClose }: { id: PanelId; onClose: () => void }) {
   return (
-    <div className="pointer-events-none absolute inset-0">
-      {showPerf && (
-        <div className="absolute left-3 top-3 rounded-md bg-black/55 px-2.5 py-1.5 font-mono text-2xs leading-4 text-white/85 backdrop-blur-sm">
-          <div>{viewportRuntime.fps.toFixed(0)} fps · {viewportRuntime.frameMs.toFixed(1)} ms</div>
-          <div className="text-white/55">
-            {viewportRuntime.drawCalls} calls · {(viewportRuntime.triangles / 1000).toFixed(0)}k tris
-          </div>
-        </div>
+    <section aria-label={PANELS[id].label} className="flex h-full min-h-0 flex-col bg-surface">
+      <header className="flex h-10 shrink-0 items-center justify-between border-b border-line pl-4 pr-1.5">
+        {isRight(id) ? (
+          <RightTabs id={id as RightTab} />
+        ) : (
+          <h2 className="text-sm font-semibold text-ink">{PANELS[id].label}</h2>
+        )}
+        <IconButton label="Close panel" size="icon-sm" onClick={onClose}>
+          <X size={15} />
+        </IconButton>
+      </header>
+      <div
+        className={cn(
+          'min-h-0 flex-1',
+          id === 'assistant' ? 'overflow-hidden' : 'overflow-y-auto pt-2',
+          id === 'design' && 'pt-0',
+        )}
+      >
+        {CONTENT[id]()}
+      </div>
+    </section>
+  );
+}
+
+/** Drag handle on the inner edge of a docked panel. Double-click restores its size. */
+function Resizer({
+  label,
+  edge,
+  value,
+  range,
+  initial,
+  onChange,
+}: {
+  label: string;
+  edge: 'left' | 'right' | 'top';
+  value: number;
+  range: [number, number];
+  initial: number;
+  onChange: (v: number) => void;
+}) {
+  const start = useRef<{ at: number; value: number } | null>(null);
+  const position = (e: PointerEvent) => (edge === 'top' ? e.clientY : e.clientX);
+  const sign = edge === 'right' ? 1 : -1;
+  return (
+    <div
+      role="separator"
+      aria-label={label}
+      aria-orientation={edge === 'top' ? 'horizontal' : 'vertical'}
+      aria-valuenow={value}
+      aria-valuemin={range[0]}
+      aria-valuemax={range[1]}
+      tabIndex={0}
+      onDoubleClick={() => onChange(initial)}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        start.current = { at: position(e), value };
+      }}
+      onPointerMove={(e) => {
+        const s = start.current;
+        if (s) onChange(clamp(s.value + (position(e) - s.at) * sign, ...range));
+      }}
+      onPointerUp={() => (start.current = null)}
+      onPointerCancel={() => (start.current = null)}
+      onKeyDown={(e) => {
+        const step = { ArrowLeft: -16, ArrowUp: -16, ArrowRight: 16, ArrowDown: 16 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        onChange(clamp(value + step * sign, ...range));
+      }}
+      className={cn(
+        'absolute z-10 touch-none transition-colors hover:bg-accent focus-visible:bg-accent active:bg-accent',
+        edge === 'top'
+          ? 'inset-x-0 -top-px h-[3px] cursor-row-resize'
+          : cn('inset-y-0 w-[3px] cursor-col-resize', edge === 'right' ? '-right-px' : '-left-px'),
       )}
-      <AnimatePresence>
-        {!cinematic && (
-          <motion.div
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            className="absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-black/55 px-3.5 py-1.5 text-2xs text-white/90 backdrop-blur-sm"
-          >
-            {cameraMode === 'orbit'
-              ? 'Click scene · WASD pan · Drag orbit · Scroll zoom'
-              : `Click scene · WASD move · Shift sprint${cameraMode === 'walk' ? ' · Space jump' : ' · E/Q up & down'} · Esc release`}
-          </motion.div>
-        )}
-        {cinematic && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/55 px-3.5 py-1.5 text-2xs text-white/90 backdrop-blur-sm"
-          >
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-danger" />
-            Cinematic fly-through — press any key to take over
-          </motion.div>
-        )}
-      </AnimatePresence>
-      <MiniMap />
+    />
+  );
+}
+
+/** A panel that slides open beside the scene. Its content keeps its width while it does. */
+function Dock({
+  side,
+  open,
+  width,
+  children,
+  resizer,
+}: {
+  side: 'left' | 'right';
+  open: boolean;
+  width: number;
+  children: ReactNode;
+  resizer: ReactNode;
+}) {
+  // Stay mounted until the closing slide is over.
+  const [shown, setShown] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setShown(true);
+      return;
+    }
+    const timer = setTimeout(() => setShown(false), 220);
+    return () => clearTimeout(timer);
+  }, [open]);
+  const [resizing, setResizing] = useState(false);
+  return (
+    <aside
+      onPointerDownCapture={(e) =>
+        (e.target as HTMLElement).getAttribute('role') === 'separator' && setResizing(true)
+      }
+      onPointerUpCapture={() => setResizing(false)}
+      className={cn(
+        'relative shrink-0 overflow-hidden bg-surface',
+        !resizing && 'transition-[width] duration-200 ease-swift',
+        open && (side === 'left' ? 'border-r border-line' : 'border-l border-line'),
+      )}
+      style={{ width: open ? width : 0 }}
+      inert={open ? undefined : ('' as unknown as boolean)}
+    >
+      <div
+        className={cn('absolute inset-y-0', side === 'left' ? 'right-0' : 'left-0')}
+        style={{ width: width - 1 }}
+      >
+        {(open || shown) && children}
+      </div>
+      {open && resizer}
+    </aside>
+  );
+}
+
+const SHEET_WIDTH = 300;
+const SHEET_HEIGHT = 'min(55dvh, 460px)';
+
+/** On smaller screens, one panel at a time over the scene. */
+function Sheet({ screen }: { screen: Screen }) {
+  const sheet = useUIStore((s) => s.sheet);
+  const { set } = useUIStore.getState();
+  if (!sheet || screen === 'wide') return null;
+  const close = () => set({ sheet: null });
+  const compact = screen === 'compact';
+  return (
+    <div
+      className={cn(
+        'absolute z-30 bg-surface shadow-float',
+        compact
+          ? 'inset-x-0 bottom-0 rounded-t-xl [&>section]:overflow-hidden [&>section]:rounded-t-xl'
+          : cn('inset-y-0', isRight(sheet) ? 'right-0' : 'left-0'),
+      )}
+      style={compact ? { height: SHEET_HEIGHT } : { width: SHEET_WIDTH }}
+    >
+      <Panel id={sheet} onClose={close} />
     </div>
   );
 }
 
 /* ------------------------------------------------------------------ */
+/* Studio                                                              */
+/* ------------------------------------------------------------------ */
 
-export default function Workspace() {
+/** Opens the project this browser last worked on, or a new one. */
+function useProject(): boolean {
   const [ready, setReady] = useState(false);
-  const ui = useUIStore();
-  const viewportWrapRef = useRef<HTMLDivElement>(null);
-
-  useShortcuts();
-  useAutosave();
-
-  // ---- Boot: open the current project or create a fresh one. ----
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       const store = useProjectStore.getState();
       const currentId = loadLocal<string | null>('current-project', null);
-      if (currentId) {
-        try {
-          const record = await getProject(currentId);
-          if (record && !cancelled) {
-            store.loadProject(record);
-            useChatStore.getState().loadFor(record.id);
-            setReady(true);
-            return;
-          }
-        } catch {
-          // fall through to a new project
-        }
-      }
-      if (!cancelled) {
+      const record = currentId ? await getProject(currentId).catch(() => undefined) : undefined;
+      if (cancelled) return;
+      if (record) {
+        store.loadProject(record);
+        useChatStore.getState().loadFor(record.id);
+      } else {
         const id = store.newProject();
         saveLocal('current-project', id);
-        const record = store.toRecord(null);
-        if (record) await putProject(record).catch(() => undefined);
+        const fresh = store.toRecord(null);
+        if (fresh) await putProject(fresh).catch(() => undefined);
         useChatStore.getState().loadFor(id);
-        setReady(true);
       }
+      if (!cancelled) setReady(true);
     })();
     return () => {
       cancelled = true;
     };
   }, []);
+  return ready;
+}
 
-  // ---- Theme class sync (the boot script set it pre-paint). ----
+/** Notes in the console whenever the world has been rebuilt. */
+function useBuildLog() {
+  const { gen } = useGeneratedWorld();
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', ui.theme === 'dark');
-  }, [ui.theme]);
+    const { buildings } = gen.stats;
+    useProjectStore
+      .getState()
+      .log(
+        'info',
+        `World built in ${gen.ms.toFixed(0)} ms, ${buildings.toLocaleString()} buildings`,
+      );
+  }, [gen]);
+}
 
-  // ---- Generation timing → console. ----
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const { ms } = (e as CustomEvent<{ ms: number }>).detail;
-      useProjectStore.getState().log('info', `World generated in ${ms.toFixed(0)} ms`);
-    };
-    window.addEventListener('atlas:generated', handler);
-    return () => window.removeEventListener('atlas:generated', handler);
-  }, []);
+export default function Workspace() {
+  const ready = useProject();
+  if (!ready)
+    return (
+      <div className="h-dvh bg-bg">
+        <Waiting text="Opening your project" />
+      </div>
+    );
+  return <Studio />;
+}
 
-  // ---- Camera bookmark event (from Shift+B). ----
+function Studio() {
+  const wide = useMediaQuery(WIDE_QUERY);
+  const compact = useMediaQuery('(max-width: 767px)');
+  const touch = useMediaQuery('(pointer: coarse)');
+  const screen: Screen = wide ? 'wide' : compact ? 'compact' : 'medium';
+
+  const leftOpen = useUIStore((s) => s.leftOpen);
+  const rightOpen = useUIStore((s) => s.rightOpen);
+  const bottomOpen = useUIStore((s) => s.bottomOpen);
+  const leftWidth = useUIStore((s) => s.leftWidth);
+  const rightWidth = useUIStore((s) => s.rightWidth);
+  const bottomHeight = useUIStore((s) => s.bottomHeight);
+  const leftTab = useUIStore((s) => s.leftTab);
+  const rightTab = useUIStore((s) => s.rightTab);
+  const showTuning = useUIStore((s) => s.showTuning);
+  const showMinimap = useUIStore((s) => s.showMinimap);
+  const sheet = useUIStore((s) => s.sheet);
+  const { set } = useUIStore.getState();
+  const { world, gen } = useGeneratedWorld();
+  const viewportWrapRef = useRef<HTMLDivElement>(null);
+  // Controls keep to the part of the scene that an open sheet leaves visible.
+  const covered =
+    !sheet || wide
+      ? undefined
+      : compact
+        ? { bottom: SHEET_HEIGHT }
+        : isRight(sheet)
+          ? { right: SHEET_WIDTH }
+          : { left: SHEET_WIDTH };
+
+  useShortcuts();
+  useAutosave();
+  useBuildLog();
+
+  // Finish what the landing page started, now that its progress can be shown.
   useEffect(() => {
-    const handler = () => buildActions().find((a) => a.id === 'cam-bookmark')?.run();
+    const { file, place } = arrival;
+    arrival.file = arrival.place = null;
+    if (file) void importFile(file);
+    else if (place !== null) set({ placeOpen: true, placeQuery: place });
+  }, [set]);
+
+  // A panel left open over the scene has no place on a wide screen.
+  useEffect(() => {
+    if (screen === 'wide') set({ sheet: null });
+  }, [screen, set]);
+
+  // ---- Camera bookmark event (from Shift+B and the toolbar). ----
+  useEffect(() => {
+    const handler = () =>
+      buildActions()
+        .find((a) => a.id === 'cam-bookmark')
+        ?.run();
     window.addEventListener('atlas:bookmark-camera', handler);
     return () => window.removeEventListener('atlas:bookmark-camera', handler);
   }, []);
@@ -206,206 +375,134 @@ export default function Workspace() {
       on('viewport:fullscreen', () => {
         const el = viewportWrapRef.current;
         if (!el) return;
-        if (document.fullscreenElement) void document.exitFullscreen();
-        else void el.requestFullscreen();
+        const refused = () =>
+          useProjectStore.getState().log('warn', 'This browser does not allow full screen here.');
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined);
+        else if (el.requestFullscreen) el.requestFullscreen().catch(refused);
+        else refused();
       }),
     [],
   );
 
-  // ---- Drag & drop import: images become guided maps, .atlas3d loads a project. ----
-  const onDrop = useCallback(async (files: File[]) => {
-    const file = files[0];
-    if (!file) return;
-    const store = useProjectStore.getState();
-    if (file.name.toLowerCase().endsWith('.atlas3d')) {
-      try {
-        const record = await readShareFile(file);
-        await putProject(record);
-        store.loadProject(record);
-        saveLocal('current-project', record.id);
-        useChatStore.getState().loadFor(record.id);
-        store.log('success', `Imported project “${record.name}”`);
-      } catch (err) {
-        store.log('error', `Import failed: ${String(err)}`);
-      }
-      return;
-    }
-    if (file.type.startsWith('image/')) {
-      try {
-        store.log('info', `Analyzing “${file.name}”…`);
-        const dataUrl = await fileToDataUrl(file);
-        const analysis = await analyzeMapImage(dataUrl, file.name, (s) => store.log('info', s));
-        store.setMapImage(dataUrl);
-        store.updateWorld({ map: { enabled: true, analysis } }, `Import map ${file.name}`);
-        store.log(
-          'success',
-          analysis.source === 'osm'
-            ? `Located “${analysis.location}” — world is built from real OpenStreetMap data`
-            : `Map analyzed — generation is now guided by “${file.name}”`,
-        );
-        useUIStore.getState().set({ leftTab: 'assets', leftOpen: true });
-      } catch (err) {
-        store.log('error', `Map import failed: ${String(err)}`);
-      }
-    }
+  // ---- Drop a map or a project anywhere on the scene. ----
+  const onDrop = useCallback((files: File[]) => {
+    if (files[0]) void importFile(files[0]);
   }, []);
-
-  const { getRootProps, isDragActive } = useDropzone({
-    onDrop: (files) => void onDrop(files),
-    noClick: true,
-    noKeyboard: true,
-  });
-
-  if (!ready) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-bg">
-        <motion.div
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 1, scale: 1 }}
-          className="flex flex-col items-center gap-3"
-        >
-          <Logo size={28} />
-          <span className="text-xs text-ink-faint">Opening workspace…</span>
-        </motion.div>
-      </div>
-    );
-  }
+  const { getRootProps, isDragActive } = useDropzone({ onDrop, noClick: true, noKeyboard: true });
 
   return (
-    <div className="flex h-screen select-none flex-col overflow-hidden bg-bg text-ink">
-      <Leva hidden={!ui.showTuning} collapsed titleBar={{ title: 'Advanced tuning' }} />
-      <TopBar />
+    <div className="flex h-dvh select-none flex-col overflow-hidden bg-bg text-ink">
+      <Leva hidden={!showTuning} collapsed titleBar={{ title: 'Lens' }} />
+      <TopBar screen={screen} />
 
-      <div className="flex min-h-0 flex-1">
-        {/* Left panel */}
-        <AnimatePresence initial={false}>
-          {ui.leftOpen && (
-            <motion.aside
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: ui.leftWidth, opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 40 }}
-              className="shrink-0 overflow-hidden border-r border-line bg-surface"
-            >
-              <div style={{ width: ui.leftWidth }} className="h-full">
-                <LeftPanel />
-              </div>
-            </motion.aside>
-          )}
-        </AnimatePresence>
-        {ui.leftOpen && (
-          <Resizer
-            orientation="vertical"
-            onDelta={(d) => ui.set({ leftWidth: clamp(ui.leftWidth + d, 200, 420) })}
-            onDoubleClick={() => ui.set({ leftWidth: 264 })}
-          />
+      <div className="relative flex min-h-0 flex-1">
+        {screen !== 'compact' && <ToolRail screen={screen} />}
+        {wide && (
+          <Dock
+            side="left"
+            open={leftOpen}
+            width={leftWidth}
+            resizer={
+              <Resizer
+                label="Left panel width"
+                edge="right"
+                value={leftWidth}
+                range={[232, 420]}
+                initial={272}
+                onChange={(v) => set({ leftWidth: v })}
+              />
+            }
+          >
+            <Panel id={leftTab} onClose={() => set({ leftOpen: false })} />
+          </Dock>
         )}
 
-        {/* Center column */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div
+        <div className="relative flex min-w-0 flex-1 flex-col">
+          <main
             {...getRootProps({
               ref: viewportWrapRef,
               className: 'relative min-h-0 flex-1 bg-bg outline-none',
+              // The dropzone would make this a second tab stop around the canvas.
+              tabIndex: -1,
+              role: undefined,
+              'aria-label': '3D scene',
             })}
           >
-            <Viewport />
-            <ViewportOverlays />
-            <AnimatePresence>
-              {isDragActive && (
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent/10 backdrop-blur-[1px]"
-                >
-                  <div className="rounded-md bg-raised px-4 py-2.5 text-[13px] text-ink shadow-float">
-                    Drop a map image or an <span className="font-mono">.atlas3d</span> project
-                  </div>
-                </motion.div>
+            <SceneBoundary>
+              <Viewport />
+            </SceneBoundary>
+            <div className="pointer-events-none absolute inset-0 overflow-hidden" style={covered}>
+              <ViewportToolbar screen={screen} />
+              <PerformanceReadout />
+              <ScaleBar />
+              <div className="absolute bottom-3 right-3 flex items-end gap-2">
+                {showMinimap && screen === 'wide' && <MiniMap />}
+                <NavigationControls showMapToggle={screen === 'wide'} />
+              </div>
+              {touch && !sheet && <TouchControls />}
+              <CameraHint touch={touch} />
+              {compact && (
+                <Credits
+                  gen={gen}
+                  world={world}
+                  className="pointer-events-auto absolute bottom-0 left-0 max-w-[70%] bg-surface/85 px-1.5 py-0.5 text-ink-muted"
+                />
               )}
-            </AnimatePresence>
-            {/* Collapsed-panel restore buttons */}
-            {!ui.leftOpen && (
-              <button
-                onClick={() => ui.togglePanel('left')}
-                className="absolute left-2 top-2 z-10 rounded-md bg-surface/90 p-1.5 text-ink-faint shadow-soft backdrop-blur hover:text-ink"
-                title="Show left panel (Ctrl+B)"
-              >
-                <PanelLeftClose size={14} className="-scale-x-100" />
-              </button>
+              <Notices />
+            </div>
+            {isDragActive && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-accent bg-black/40">
+                <p className="rounded bg-surface px-4 py-2.5 text-sm text-ink">
+                  Drop a map image or an .atlas3d project
+                </p>
+              </div>
             )}
-            {!ui.rightOpen && (
-              <button
-                onClick={() => ui.togglePanel('right')}
-                className="absolute right-2 top-14 z-10 rounded-md bg-surface/90 p-1.5 text-ink-faint shadow-soft backdrop-blur hover:text-ink"
-                title="Show right panel (Ctrl+I)"
-              >
-                <PanelRightClose size={14} className="-scale-x-100" />
-              </button>
-            )}
-            {!ui.bottomOpen && (
-              <button
-                onClick={() => ui.togglePanel('bottom')}
-                className="absolute bottom-2 left-2 z-10 rounded-md bg-surface/90 p-1.5 text-ink-faint shadow-soft backdrop-blur hover:text-ink"
-                title="Show bottom panel (Ctrl+J)"
-              >
-                <PanelBottomClose size={14} className="-scale-y-100" />
-              </button>
-            )}
-          </div>
+          </main>
 
-          {ui.bottomOpen && (
-            <Resizer
-              orientation="horizontal"
-              onDelta={(d) => ui.set({ bottomHeight: clamp(ui.bottomHeight - d, 110, 380) })}
-              onDoubleClick={() => ui.set({ bottomHeight: 176 })}
-            />
+          {screen !== 'compact' && bottomOpen && (
+            <div
+              className="relative shrink-0 border-t border-line"
+              style={{ height: bottomHeight }}
+            >
+              <Resizer
+                label="Activity height"
+                edge="top"
+                value={bottomHeight}
+                range={[120, 380]}
+                initial={184}
+                onChange={(v) => set({ bottomHeight: v })}
+              />
+              <Activity />
+            </div>
           )}
-          <AnimatePresence initial={false}>
-            {ui.bottomOpen && (
-              <motion.section
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: ui.bottomHeight, opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 40 }}
-                className="shrink-0 overflow-hidden border-t border-line"
-              >
-                <div style={{ height: ui.bottomHeight }}>
-                  <BottomPanel />
-                </div>
-              </motion.section>
-            )}
-          </AnimatePresence>
+          {screen === 'medium' && <Sheet screen={screen} />}
         </div>
 
-        {/* Right panel */}
-        {ui.rightOpen && (
-          <Resizer
-            orientation="vertical"
-            onDelta={(d) => ui.set({ rightWidth: clamp(ui.rightWidth - d, 260, 480) })}
-            onDoubleClick={() => ui.set({ rightWidth: 320 })}
-          />
+        {wide && (
+          <Dock
+            side="right"
+            open={rightOpen}
+            width={rightWidth}
+            resizer={
+              <Resizer
+                label="Right panel width"
+                edge="left"
+                value={rightWidth}
+                range={[264, 460]}
+                initial={300}
+                onChange={(v) => set({ rightWidth: v })}
+              />
+            }
+          >
+            <Panel id={rightTab} onClose={() => set({ rightOpen: false })} />
+          </Dock>
         )}
-        <AnimatePresence initial={false}>
-          {ui.rightOpen && (
-            <motion.aside
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: ui.rightWidth, opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 40 }}
-              className="shrink-0 overflow-hidden border-l border-line bg-surface"
-            >
-              <div style={{ width: ui.rightWidth }} className="h-full">
-                <RightPanel />
-              </div>
-            </motion.aside>
-          )}
-        </AnimatePresence>
+        {screen === 'compact' && <Sheet screen={screen} />}
       </div>
 
-      <StatusBar />
+      {compact ? <TabBar /> : <TelemetryBar />}
       <CommandPalette />
+      <PlaceDialog />
       <ShortcutsOverlay />
       <SettingsDialog />
     </div>

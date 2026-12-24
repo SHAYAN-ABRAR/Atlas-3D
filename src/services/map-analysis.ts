@@ -1,6 +1,7 @@
 import { MAP_ANALYSIS_RES } from '@/config/constants';
 import { classifyPixels } from '@/lib/classify';
 import type { MapAnalysis } from '@/types/world';
+import type { BuiltPlace } from './real-place';
 
 export function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -15,7 +16,8 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not decode image'));
+    img.onerror = () =>
+      reject(new Error('This file is not an image the browser can open. Use PNG, JPG or WEBP.'));
     img.src = src;
   });
 }
@@ -51,26 +53,33 @@ function classifyInWorker(
 }
 
 /**
- * Analyzes an uploaded map into terrain / water / vegetation / road /
- * building cells. First tries to auto-locate the map from the place labels
- * in the image and build the grid from real OpenStreetMap data; when the
- * map can't be confidently located (no labels, offline, ambiguous hits) it
- * falls back to on-device pixel classification.
+ * Turns an uploaded map into something the generator can build. First tries to
+ * work out where on Earth it is, and builds that place from real data. When
+ * nothing in the image says where it is, or its data cannot be loaded, the
+ * image's own colors are read on this device instead.
  */
 export async function analyzeMapImage(
   dataUrl: string,
   sourceName: string,
   onStatus?: (status: string) => void,
-): Promise<MapAnalysis> {
+  signal?: AbortSignal,
+): Promise<BuiltPlace> {
+  const warnings: string[] = [];
   try {
     const { locateMap } = await import('./geolocate');
-    const located = await locateMap(dataUrl, sourceName, onStatus);
-    if (located) return located.analysis;
-  } catch {
-    // any geolocation failure falls through to pixel classification
+    const located = await locateMap(dataUrl, sourceName, onStatus, signal);
+    if (located) return located;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    warnings.push(
+      `This map could not be matched to a real place. ${err instanceof Error ? err.message : ''} It was built from its colors instead.`.replace(
+        /\s+/g,
+        ' ',
+      ),
+    );
   }
-  onStatus?.('Classifying map pixels…');
-  return classifyMapImage(dataUrl, sourceName);
+  onStatus?.('Reading water, streets and buildings from the image…');
+  return { analysis: await classifyMapImage(dataUrl, sourceName), warnings };
 }
 
 /** Pure on-device pixel classification (the offline path). */

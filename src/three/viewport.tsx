@@ -5,21 +5,17 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { useControls } from 'leva';
 import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
+import { useGeneratedWorld } from '@/hooks/use-generated-world';
 import { QUALITY_LEVELS } from '@/config/constants';
 import { on, viewportRuntime } from '@/lib/bus';
 import { AdaptiveQuality } from '@/lib/render-quality';
-import { generateWorld } from '@/lib/worldgen';
 import { captureScreenshot, exportGLTF, exportOBJ } from '@/services/exporters';
 import { useProjectStore } from '@/stores/project-store';
 import { useUIStore } from '@/stores/ui-store';
-import { Atmosphere } from './atmosphere';
-import { Buildings } from './buildings';
+import type { GeneratedWorld } from '@/types/world';
 import { CameraRig } from './camera-rig';
-import { Particles } from './particles';
-import { Roads } from './roads';
-import { Terrain } from './terrain';
-import { Vegetation } from './vegetation';
-import { Water } from './water';
+import { SCENE_TONE_MAPPING } from './shaders';
+import { WorldScene } from './world-scene';
 
 function PerfTracker() {
   const gl = useThree((s) => s.gl);
@@ -35,11 +31,14 @@ function PerfTracker() {
   }, [gl]);
 
   useFrame((_, delta) => {
-    const fps = 1 / Math.max(delta, 1e-4);
-    viewportRuntime.fps = viewportRuntime.fps * 0.92 + fps * 0.08;
-    viewportRuntime.frameMs = viewportRuntime.frameMs * 0.92 + delta * 1000 * 0.08;
+    // Smooth the time per frame, not its inverse: a burst of short frames would
+    // otherwise count for far more than the long one before it.
+    viewportRuntime.frameMs = viewportRuntime.frameMs * 0.94 + Math.min(delta, 1) * 60;
+    viewportRuntime.fps = 1000 / Math.max(viewportRuntime.frameMs, 0.1);
     viewportRuntime.drawCalls = gl.info.render.calls;
     viewportRuntime.triangles = gl.info.render.triangles;
+    viewportRuntime.geometries = gl.info.memory.geometries;
+    viewportRuntime.textures = gl.info.memory.textures;
     gl.info.reset();
 
     const { autoQuality, quality, set } = useUIStore.getState();
@@ -56,6 +55,75 @@ function PerfTracker() {
         .getState()
         .log('warn', `Sustained low FPS — auto quality stepped down to “${next}”`);
     }
+  });
+  return null;
+}
+
+/** Keeps track of the ground under the pointer, for the coordinate readout. */
+function PointerProbe({ gen }: { gen: GeneratedWorld }) {
+  const { gl, camera } = useThree();
+  const pointer = useRef<THREE.Vector2 | null>(null);
+  const wait = useRef(0);
+  useEffect(() => {
+    const canvas = gl.domElement;
+    const move = (e: PointerEvent) => {
+      const box = canvas.getBoundingClientRect();
+      pointer.current = new THREE.Vector2(
+        ((e.clientX - box.left) / box.width) * 2 - 1,
+        1 - ((e.clientY - box.top) / box.height) * 2,
+      );
+    };
+    const leave = () => {
+      pointer.current = null;
+      viewportRuntime.cursor = null;
+    };
+    canvas.addEventListener('pointermove', move);
+    canvas.addEventListener('pointerleave', leave);
+    return () => {
+      canvas.removeEventListener('pointermove', move);
+      canvas.removeEventListener('pointerleave', leave);
+      leave();
+    };
+  }, [gl]);
+
+  const ray = useMemo(() => new THREE.Raycaster().ray, []);
+  const at = useMemo(() => new THREE.Vector3(), []);
+  useFrame((_, delta) => {
+    wait.current -= delta;
+    if (!pointer.current || wait.current > 0) return;
+    wait.current = 0.08;
+    ray.origin.setFromMatrixPosition(camera.matrixWorld);
+    ray.direction
+      .set(pointer.current.x, pointer.current.y, 0.5)
+      .unproject(camera)
+      .sub(ray.origin)
+      .normalize();
+    // March until the ray is below ground, then halve the last step.
+    const above = (t: number) => {
+      ray.at(t, at);
+      return at.y - gen.heightAt(at.x, at.z);
+    };
+    let [near, far] = [0, 0];
+    let hit = false;
+    for (let t = 2; t < gen.size * 3; t *= 1.04) {
+      near = far;
+      far = t;
+      if (above(t) <= 0) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit)
+      for (let i = 0; i < 9; i++) {
+        const middle = (near + far) / 2;
+        if (above(middle) > 0) near = middle;
+        else far = middle;
+      }
+    const half = gen.size / 2;
+    viewportRuntime.cursor =
+      hit && Math.abs(at.x) <= half && Math.abs(at.z) <= half
+        ? [at.x, gen.heightAt(at.x, at.z), at.z]
+        : null;
   });
   return null;
 }
@@ -110,7 +178,7 @@ function ViewportBus({ worldRef }: { worldRef: React.RefObject<THREE.Group> }) {
 function ViewportTuning() {
   const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
   const { fieldOfView } = useControls('Camera', {
-    fieldOfView: { value: 50, min: 28, max: 95, step: 1 },
+    fieldOfView: { value: 45, min: 28, max: 95, step: 1 },
   });
   useEffect(() => {
     camera.fov = fieldOfView;
@@ -120,15 +188,13 @@ function ViewportTuning() {
 }
 
 export default function Viewport() {
-  const world = useProjectStore((s) => s.world);
+  const { world, gen } = useGeneratedWorld();
   const showGrid = useUIStore((s) => s.showGrid);
   const showGizmo = useUIStore((s) => s.showGizmo);
   const quality = useUIStore((s) => s.quality);
   const layers = useUIStore((s) => s.layers);
   const q = QUALITY_LEVELS[quality];
   const worldRef = useRef<THREE.Group>(null);
-
-  const gen = useMemo(() => generateWorld(world), [world]);
 
   return (
     <div id="viewport-canvas-wrap" className="absolute inset-0">
@@ -140,23 +206,15 @@ export default function Viewport() {
           preserveDrawingBuffer: true,
           powerPreference: 'high-performance',
         }}
-        camera={{ fov: 50, near: 0.5, far: 4000, position: [190, 150, 190] }}
+        camera={{ fov: 45, near: 0.5, far: 9000, position: [190, 150, 190] }}
         onCreated={({ gl }) => {
-          gl.toneMapping = THREE.ACESFilmicToneMapping;
+          gl.toneMapping = SCENE_TONE_MAPPING;
         }}
       >
-        <Atmosphere world={world} />
-        <group ref={worldRef} name="atlas-world">
-          {layers.terrain && <Terrain gen={gen} world={world} />}
-          {layers.water && world.water.enabled && <Water gen={gen} world={world} />}
-          {layers.roads && <Roads gen={gen} world={world} />}
-          {layers.buildings && <Buildings gen={gen} world={world} />}
-          {layers.vegetation && <Vegetation gen={gen} world={world} />}
-        </group>
-        {layers.effects && <Particles mode={world.effects.particles} />}
+        <WorldScene world={world} gen={gen} layers={layers} exportRef={worldRef} />
         {showGrid && (
           <Grid
-            position={[0, gen.waterLevel + 0.3, 0]}
+            position={[0, Math.max(gen.heightAt(0, 0), gen.waterLevel) + 0.3, 0]}
             args={[10, 10]}
             infiniteGrid
             cellSize={10}
@@ -181,6 +239,7 @@ export default function Viewport() {
           </GizmoHelper>
         )}
         <PerfTracker />
+        <PointerProbe gen={gen} />
         <ViewportBus worldRef={worldRef} />
         <ViewportTuning />
       </Canvas>

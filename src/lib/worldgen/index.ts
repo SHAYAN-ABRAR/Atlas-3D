@@ -1,7 +1,11 @@
 import { HEIGHTFIELD_RES, WORLD_SIZE } from '@/config/constants';
-import type { GeneratedWorld, WorldState } from '@/types/world';
-import { generateCity } from './city';
+import { clamp, hashText } from '@/lib/utils';
+import type { GeneratedWorld, MapAnalysis, WorldState } from '@/types/world';
+import { UNPAVED_STYLES, generateCity } from './city';
+import { gradeRoads } from './grading';
 import { buildHeightfield, makeSampler } from './heightfield';
+import { buildPlaceHeightfield } from './place';
+import { cutRoadbeds } from './road-profile';
 import { generateVegetation } from './vegetation';
 
 /**
@@ -12,18 +16,32 @@ import { generateVegetation } from './vegetation';
 const cache = new Map<string, GeneratedWorld>();
 const CACHE_LIMIT = 6;
 
+// A real place carries megabytes of footprints, so its key is a hash, worked out once.
+const analysisKeys = new WeakMap<MapAnalysis, string>();
+
+function analysisKey(analysis: MapAnalysis): string {
+  let key = analysisKeys.get(analysis);
+  if (key === undefined) {
+    // Exact inputs avoid stale roads when two maps share a classified raster.
+    const content = JSON.stringify([
+      analysis.width,
+      analysis.height,
+      analysis.cells,
+      analysis.roadPaths ?? null,
+      analysis.coverage,
+      analysis.geo ?? null,
+      analysis.elevation ?? null,
+      analysis.footprints ?? null,
+      analysis.treePoints ?? null,
+    ]);
+    key = `${content.length}:${hashText(content)}`;
+    analysisKeys.set(analysis, key);
+  }
+  return key;
+}
+
 function genKey(world: WorldState): string {
   const analysis = world.map.enabled ? world.map.analysis : null;
-  // Exact inputs avoid stale roads when two maps share a classified raster.
-  const mapKey = analysis
-    ? [
-        analysis.width,
-        analysis.height,
-        analysis.cells,
-        analysis.roadPaths ?? null,
-        analysis.coverage,
-      ]
-    : null;
   return JSON.stringify([
     world.seed,
     world.terrain,
@@ -31,80 +49,56 @@ function genKey(world: WorldState): string {
     world.city,
     world.roads,
     world.vegetation,
-    mapKey,
+    analysis && analysisKey(analysis),
+    analysis?.geo ? (world.map.exaggeration ?? 1) : null,
   ]);
 }
 
+/** About 4 m between ground samples for real places, however large they are. */
+const placeResolution = (size: number) => clamp(Math.round(size / 4) + 1, HEIGHTFIELD_RES, 401);
+
 export function generateWorld(world: WorldState): GeneratedWorld {
   const key = genKey(world);
-  const cached = cache.get(key);
-  if (cached) {
-    // Refresh LRU position.
-    cache.delete(key);
-    cache.set(key, cached);
-    return cached;
+  let generated = cache.get(key);
+  // Refresh LRU position.
+  if (generated) cache.delete(key);
+  else generated = buildWorld(world, key);
+  cache.set(key, generated);
+  if (cache.size > CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
+  return generated;
+}
 
+/** Generates without touching the cache, for previews that must not push out the open world. */
+export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWorld {
   const t0 = performance.now();
-  const size = WORLD_SIZE;
-  const res = HEIGHTFIELD_RES;
+  const analysis = world.map.enabled ? world.map.analysis : null;
+  const geo = analysis?.geo ?? null;
+  const size = geo ? geo.sideMeters : WORLD_SIZE;
+  const res = geo ? placeResolution(size) : HEIGHTFIELD_RES;
 
-  const { heights, waterLevel } = buildHeightfield(world, res, size);
+  const { heights, waterLevel, waterAt, apronAt, seaLevelOffset } = geo
+    ? buildPlaceHeightfield(world, analysis!, res, size)
+    : buildHeightfield(world, res, size);
   let sampler = makeSampler(heights, res, size);
 
-  const { roads, polylines, junctions, buildings } = generateCity(world, sampler, waterLevel, size);
+  const { roads, polylines, centerlines, junctions, buildings } = generateCity(
+    world,
+    sampler,
+    waterLevel,
+    size,
+  );
 
   const half = size / 2;
   const cell = size / (res - 1);
 
-  // Grade the terrain along every road so streets rest on smooth, even ground.
-  for (const r of roads) {
-    const len = Math.hypot(r.bx - r.ax, r.bz - r.az);
-    if (len < 1) continue;
-    const steps = Math.max(2, Math.ceil(len / (cell * 0.8)));
-    const path: number[] = [];
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      path.push(sampler(r.ax + (r.bx - r.ax) * t, r.az + (r.bz - r.az) * t));
-    }
-    // Moving average = the graded route profile.
-    const smooth = path.map((_, i) => {
-      let sum = 0;
-      let n = 0;
-      for (let k = -4; k <= 4; k++) {
-        const j = i + k;
-        if (j >= 0 && j < path.length) {
-          sum += path[j];
-          n++;
-        }
-      }
-      return sum / n;
-    });
-    const radius = r.width * 0.5 + 2.5;
-    for (let s = 0; s <= steps; s++) {
-      // Deep-water spans become bridges — the renderer keeps the deck above
-      // the surface — so leave the lakebed alone instead of raising a berm
-      // that pokes through the water as a mud causeway. Shallow shore zones
-      // still grade up to form natural abutments.
-      if (world.water.enabled && smooth[s] < waterLevel - 0.7) continue;
-      const t = s / steps;
-      const cx = r.ax + (r.bx - r.ax) * t;
-      const cz = r.az + (r.bz - r.az) * t;
-      const target = Math.max(smooth[s], waterLevel + 0.4);
-      const x0 = Math.max(0, Math.floor((cx - radius + half) / cell));
-      const x1 = Math.min(res - 1, Math.ceil((cx + radius + half) / cell));
-      const z0 = Math.max(0, Math.floor((cz - radius + half) / cell));
-      const z1 = Math.min(res - 1, Math.ceil((cz + radius + half) / cell));
-      for (let z = z0; z <= z1; z++) {
-        for (let x = x0; x <= x1; x++) {
-          const d = Math.hypot(-half + x * cell - cx, -half + z * cell - cz) / radius;
-          if (d > 1) continue;
-          const i = z * res + x;
-          heights[i] += (target - heights[i]) * 0.85 * (1 - d * d);
-        }
-      }
-    }
-  }
+  const roadway = gradeRoads(heights, res, size, centerlines ?? polylines, {
+    waterAt,
+    waterEnabled: world.water.enabled,
+    sidewalks: world.roads.sidewalks && !UNPAVED_STYLES.has(world.city.style),
+  });
   sampler = makeSampler(heights, res, size);
 
   // Settle each building onto a flat pad so nothing floats or clips. Road
@@ -112,8 +106,9 @@ export function generateWorld(world: WorldState): GeneratedWorld {
   // instead of leaving a building poking out of the water.
   const settled: typeof buildings = [];
   for (const b of buildings) {
-    b.y = sampler(b.x, b.z);
-    if (b.y < waterLevel + 0.5) continue;
+    // Mapped buildings are really there, so they stay even on a shoreline.
+    b.y = geo ? Math.max(sampler(b.x, b.z), waterAt(b.x, b.z) + 0.6) : sampler(b.x, b.z);
+    if (!geo && b.y < waterLevel + 0.5) continue;
     settled.push(b);
     const rad = Math.max(b.w, b.d) * 0.72 + cell;
     const x0 = Math.max(0, Math.floor((b.x - rad + half) / cell));
@@ -127,15 +122,30 @@ export function generateWorld(world: WorldState): GeneratedWorld {
         const d = Math.hypot(wx - b.x, wz - b.z) / rad;
         if (d > 1) continue;
         const i = z * res + x;
-        const blend = 0.9 * (1 - d * d);
+        // Never lift the pavement of the street next door.
+        const blend = 0.9 * (1 - d * d) * (1 - roadway[i]);
         heights[i] = heights[i] + (b.y - heights[i]) * blend;
       }
     }
   }
   sampler = makeSampler(heights, res, size);
+  // Foundations reach the lowest ground under the building.
+  for (const b of settled) {
+    const c = Math.cos(b.rotation);
+    const s = Math.sin(b.rotation);
+    let low = b.y;
+    for (const [lx, lz] of [
+      [-b.w / 2, -b.d / 2],
+      [b.w / 2, -b.d / 2],
+      [b.w / 2, b.d / 2],
+      [-b.w / 2, b.d / 2],
+    ])
+      low = Math.min(low, sampler(b.x + c * lx + s * lz, b.z - s * lx + c * lz));
+    b.footing = low;
+  }
 
   // Occupancy grid so trees keep clear of streets and lots.
-  const OCC = 128;
+  const OCC = geo ? clamp(Math.round(size / 2.5), 128, 640) : 128;
   const occ = new Uint8Array(OCC * OCC);
   const occScale = OCC / size;
   const mark = (x: number, z: number, r: number) => {
@@ -161,11 +171,15 @@ export function generateWorld(world: WorldState): GeneratedWorld {
     return occ[gz * OCC + gx] === 1;
   };
 
-  const trees = generateVegetation(world, sampler, waterLevel, size, isOccupied);
+  const trees = generateVegetation(world, sampler, waterAt, size, isOccupied);
 
   // Stats
   let underwater = 0;
-  for (let i = 0; i < heights.length; i++) if (heights[i] < waterLevel) underwater++;
+  for (let i = 0; i < heights.length; i++) {
+    const x = -half + (i % res) * cell;
+    const z = -half + Math.floor(i / res) * cell;
+    if (heights[i] < waterAt(x, z)) underwater++;
+  }
   let roadLength = 0;
   for (const r of roads) roadLength += Math.hypot(r.bx - r.ax, r.bz - r.az);
   let tallest = 0;
@@ -185,6 +199,11 @@ export function generateWorld(world: WorldState): GeneratedWorld {
     buildings: settled,
     trees,
     heightAt: sampler,
+    waterAt,
+    apronAt,
+    geo,
+    seaLevelOffset,
+    ms: 0,
     stats: {
       buildings: settled.length,
       tallestBuilding: tallest,
@@ -192,28 +211,18 @@ export function generateWorld(world: WorldState): GeneratedWorld {
       roadLength,
       waterCoverage: underwater / heights.length,
       greenCoverage,
+      // Averages measured from the finished meshes: the first buildings carry
+      // every railing, and most trees stand far enough away to be simple.
       triangleEstimate:
         (res - 1) * (res - 1) * 2 +
-        settled.length * 22 +
-        trees.length * 60 +
-        roads.length * 12 +
-        junctions.length * 18,
+        Math.min(settled.length, 260) * 740 +
+        Math.max(0, settled.length - 260) * 200 +
+        trees.length * 180 +
+        roadLength * 16,
     },
   };
 
-  cache.set(key, generated);
-  if (cache.size > CACHE_LIMIT) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-
-  if (typeof window !== 'undefined') {
-    // Signal generation timing to whoever is listening (console panel).
-    window.dispatchEvent(
-      new CustomEvent('atlas:generated', {
-        detail: { ms: performance.now() - t0, stats: generated.stats },
-      }),
-    );
-  }
+  cutRoadbeds(generated, world.water.enabled);
+  generated.ms = performance.now() - t0;
   return generated;
 }
