@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --test tests/regressions.test.mjs tests/places.test.mjs tests/traffic.test.mjs",
+    "test": "node --test tests/regressions.test.mjs tests/places.test.mjs tests/traffic.test.mjs tests/ground.test.mjs tests/looks.test.mjs tests/maps.test.mjs",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\""
   },
   "dependencies": {
@@ -16,10 +16,12 @@
     "@fontsource-variable/overpass-mono": "^5.3.1",
     "@react-three/drei": "^9.114.0",
     "@react-three/fiber": "^8.17.10",
+    "@react-three/postprocessing": "^2.19.1",
     "clsx": "^2.1.1",
     "leva": "^0.9.35",
     "lucide-react": "^0.446.0",
     "next": "^14.2.13",
+    "postprocessing": "^6.39.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-dropzone": "^14.2.9",

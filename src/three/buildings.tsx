@@ -6,14 +6,15 @@ import * as THREE from 'three';
 import { BUILDING_STYLES, MATERIAL_OVERRIDES } from '@/config/constants';
 import { settle } from '@/lib/easing';
 import { hashString } from '@/lib/utils';
-import type { BuildingInstance, GeneratedWorld, WorldState } from '@/types/world';
+import type { BuildingInstance, FacadeKind, GeneratedWorld, WorldState } from '@/types/world';
 import { buildArchitecture } from './architecture';
-import { GROW_SECONDS, detailMaterial, growing, patch, scene } from './shaders';
+import { facadeShader } from './facades';
+import { GROW_SECONDS, detailMaterial, growing, lamplit, patch, rimLight, scene } from './shaders';
 import {
   createFacade,
+  createGuards,
   createSurface,
   disposeTextures,
-  type FacadeKind,
   type PbrTextures,
 } from './textures';
 
@@ -74,7 +75,8 @@ export function Buildings({ gen, world }: { gen: GeneratedWorld; world: WorldSta
   useEffect(
     () => () => {
       built.facades.forEach(([, geometry]) => geometry.dispose());
-      [built.membrane, built.tiles, built.details].forEach((geometry) => geometry?.dispose());
+      const { membrane, tiles, details, guards } = built;
+      [membrane, tiles, details, guards].forEach((geometry) => geometry?.dispose());
     },
     [built],
   );
@@ -87,7 +89,12 @@ export function Buildings({ gen, world }: { gen: GeneratedWorld; world: WorldSta
   const library = useMemo(() => {
     const textures = new Map<string, PbrTextures>();
     const materials = new Map<string, THREE.MeshStandardMaterial>();
-    const surfaced = (key: string, make: () => PbrTextures, relief: number) => {
+    const surfaced = (
+      key: string,
+      make: () => PbrTextures,
+      relief: number,
+      shade: Parameters<typeof patch>[2],
+    ) => {
       let material = materials.get(key);
       if (material) return material;
       const set = make();
@@ -112,49 +119,54 @@ export function Buildings({ gen, world }: { gen: GeneratedWorld; world: WorldSta
                 }
               : {}),
           }),
-          'finish',
-          (shader) => {
-            // Wall paint and material overrides stop at the windows. Glass has
-            // its own coating, one tint per building.
-            shader.uniforms.uFinish = finish;
-            shader.fragmentShader = shader.fragmentShader
-              .replace('#include <common>', '#include <common>\nuniform vec2 uFinish;')
-              .replace(
-                '#include <color_fragment>',
-                `#include <color_fragment>
-                if (texture2D(roughnessMap, vRoughnessMapUv).g < 0.3) {
-                  float coat = sin(vColor.r * 61.0 + vColor.b * 37.0);
-                  vec3 tint = coat > 0.0 ? mix(vec3(0.97, 1.0, 1.0), vec3(0.82, 0.98, 1.1), coat)
-                                         : mix(vec3(0.97, 1.0, 1.0), vec3(1.04, 0.98, 0.88), -coat);
-                  diffuseColor.rgb *= tint / max(vColor, vec3(0.01));
-                }`,
-              )
-              .replace(
-                '#include <metalnessmap_fragment>',
-                `#include <metalnessmap_fragment>
-                if (uFinish.x >= 0.0 && roughnessFactor > 0.3) {
-                  roughnessFactor = uFinish.x;
-                  metalnessFactor = uFinish.y;
-                }`,
-              );
-          },
+          set.emissive ? 'facade' : 'roof',
+          shade,
         ),
         clock,
       );
       materials.set(key, material);
       return material;
     };
+    const roof: typeof lamplit = (shader) => {
+      lamplit(shader);
+      rimLight(shader, '0.2');
+    };
+    const railings = createGuards();
     return {
-      facade: (kind: FacadeKind) => surfaced(kind, () => createFacade(kind), 0.9),
-      membrane: () => surfaced('membrane', () => createSurface('membrane'), 0.6),
-      tiles: () => surfaced('tiles', () => createSurface('tiles'), 1),
+      facade: (kind: FacadeKind) =>
+        surfaced(
+          kind,
+          () => createFacade(kind),
+          0.9,
+          (shader) => facadeShader(shader, kind, finish),
+        ),
+      membrane: () => surfaced('membrane', () => createSurface('membrane'), 0.6, roof),
+      tiles: () => surfaced('tiles', () => createSurface('tiles'), 1, roof),
       details: growing(detailMaterial(), clock),
+      guards: growing(
+        patch(
+          new THREE.MeshStandardMaterial({
+            map: railings,
+            vertexColors: true,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+            roughness: 0.3,
+            metalness: 0.4,
+          }),
+          'guard',
+          lamplit,
+        ),
+        clock,
+      ),
       shadow: growing(new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }), clock),
       materials,
       dispose() {
         textures.forEach(disposeTextures);
         materials.forEach((m) => m.dispose());
         this.details.dispose();
+        this.guards.dispose();
+        railings.dispose();
         this.shadow.dispose();
       },
     };
@@ -163,6 +175,7 @@ export function Buildings({ gen, world }: { gen: GeneratedWorld; world: WorldSta
 
   useFrame((_, delta) => {
     clock.value += Math.min(delta, 0.05);
+    // Only exported models use this; on screen the facade shader lights the rooms.
     library.materials.forEach((m) => {
       if (m.emissiveMap) m.emissiveIntensity = scene.glow.value;
     });
@@ -215,6 +228,9 @@ export function Buildings({ gen, world }: { gen: GeneratedWorld; world: WorldSta
           castShadow
           receiveShadow
         />
+      )}
+      {built.guards && (
+        <mesh name="railings" geometry={built.guards} material={library.guards} receiveShadow />
       )}
     </group>
   );

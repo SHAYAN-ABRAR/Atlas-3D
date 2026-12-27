@@ -257,3 +257,12 @@ const LEFT_HAND_TRAFFIC = new Set(
 
 export const drivesOnLeft = (countryCode?: string) =>
   !!countryCode && LEFT_HAND_TRAFFIC.has(countryCode.toLowerCase());
+
+/** Where the line between opposite directions is yellow. It is white in most other countries. */
+const YELLOW_LINES = new Set(
+  'ar bo br ca cn co cr do ec gt hn kr mx ni no pa pe ph pr py sv th tw us uy ve vn'.split(' '),
+);
+
+/** Invented streets, which have no country, get yellow lines too. */
+export const yellowCentreLines = (countryCode?: string) =>
+  !countryCode || YELLOW_LINES.has(countryCode.toLowerCase());

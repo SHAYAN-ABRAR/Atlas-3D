@@ -96,9 +96,20 @@ What comes from where:
 |---|---|---|
 | Position, name, address | [Nominatim](https://nominatim.org/) | Turns the search into latitude, longitude and an address. |
 | Streets | OpenStreetMap, through [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) | Real centrelines with lane counts, one-way rules, bridges and flyovers. Traffic keeps to the side that country drives on. |
-| Buildings | OpenStreetMap | Real outlines, courtyards included. Mapped heights and floor counts are used as they are; missing heights are estimated. |
-| Water, parks, woods, trees | OpenStreetMap | Lakes with islands, rivers, coastlines, green areas, and single trees where they are mapped. |
-| Ground | [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), then [Open-Meteo](https://open-meteo.com/) | Measured elevation, with rooftop noise smoothed out. |
+| Buildings | OpenStreetMap | Real outlines, with courtyards and separately mapped parts. Mapped heights, floors, wall materials, colors and roof shapes are used as they are. |
+| Water, parks, woods, trees | OpenStreetMap | Lakes with islands, rivers, coastlines, beaches, green areas, and single trees where they are mapped. |
+| Ground | [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), then [Open-Meteo](https://open-meteo.com/) | Measured elevation, smoothed between its points. Rooftops that show in the data are taken out, and the sea is level. |
+
+**What nobody has mapped** is filled in from the buildings around it and from what is usual in
+that part of the world: facades, roof pitch, paint and brick colors, shops, balconies, water
+tanks, and the trees in the streets. This is what the architecture *Modern* and the trees
+*Mixed forest* mean for a real place, and both are the default. Any other choice dresses the
+same buildings and trees in that style.
+
+**How the ground is shaped.** Streets and lots are cut level into the slope, with retaining
+walls and steps where it is steep. Where streets or houses stand by the water, the bank becomes
+a quay. Bridges start at the top of their banks, on abutments, and clear the water or the street
+below them.
 
 The **Place** panel lists the centre, the bounding box, how the place was found, and how
 many buildings have a mapped height. The status bar shows the coordinates under the pointer.
@@ -158,21 +169,23 @@ and WEBP up to 40 MB work.
 
 When one of these works, the real place is built as described above.
 
-**2. Reading the colors (everything else, and the offline fallback).** The image is
-downsampled to a 96×96 grid in a Web Worker, auto-leveled so hazy and punchy renders measure
-alike, and each cell is classified:
+**2. Reading the picture (everything else, and the offline fallback).** A Web Worker reads the
+image at 768×768 pixels. It first tells a drawing, which is made of a few flat inks, from a
+photograph, and then looks for:
 
-| Class | Detected from | Effect on generation |
-|---|---|---|
-| Water | blue or algae-green, glassy-smooth regions | sinks below the water line |
-| Vegetation | green-dominant or textured dark canopy | forests concentrate here |
-| Road | ribbon-shaped gray/dark corridors, route overlays | road segments trace the runs |
-| Building | massive bright or textured blocks, brick/roof reds | lots and structures appear here |
-| Terrain | warm dirt, sand, open ground, everything else | normal heightfield |
+| Class | In a drawn map | In an aerial photo | What is built |
+|---|---|---|---|
+| Water | the bluest ink | calm, dark areas | rivers and lakes, which run on under bridges |
+| Vegetation | green inks | whatever is greener than the rest | woods and lawns |
+| Road | long ribbons of one width | lines along which the photo stays even | streets of that width that meet in junctions |
+| Building | compact patches that stand out from the ground | rough, bright areas | houses |
+| Terrain | the ink closest to bare paper | everything else | open ground |
 
-Ambiguous colors (gray pavement vs. rooftop, dark pond vs. tree shade) are resolved by
-*shape*: thin ribbons become streets, compact smooth blobs become water, textured mass
-becomes buildings or canopy.
+In a drawing, letters and symbols are read past, and every building keeps its outline, with
+straight walls, right angles and courtyards. A photograph does not show where one roof ends and
+the next begins, so houses are lined up along the streets where the roofs are; expect the
+overall picture to be right rather than every house. A photograph of open country becomes open
+country.
 
 The map is stored with the project, so you can read it again, replace it, remove it, or
 switch **Follow this map** off at any time. This works with floor plans, blueprints,
@@ -351,23 +364,35 @@ cheap.
   channels. The land carries on past the map's edge into the haze.
 - **Towns:** three street layouts (*grid*, *radial*, *organic*) with terrain-aware lot
   placement, downtown height falloff, and terrain **grading**: the ground is smoothed under
-  every road and flattened under every building. Medieval radial towns get a castle keep.
-- **Streets:** asphalt with cracks, repairs and oil stains, lane markings, crosswalks, stop lines, curbs,
-  sidewalks and street lamps, with rounded corners at every junction and bridges over water.
+  every road and flattened under every building, and a wall or a quay is a clean cut in it.
+  Medieval radial towns get a castle keep.
+- **Streets:** asphalt with cracks, repairs, oil stains and puddles, lane markings in the colors
+  of the country, crosswalks, stop lines, curbs, sidewalks and street lamps, with rounded
+  corners at every junction, retaining walls, stairs, and bridges with piers and abutments.
 - **Traffic:** cars, vans and buses follow lanes through curved turns, keep their distance,
-  brake for corners and give way at junctions. People walk on the sidewalks.
+  brake for corners and give way at junctions. Wheels turn by exactly the way driven, and
+  bodies dive and lean on their springs. People walk on the sidewalks, and a foot on the ground
+  stays where it was put down.
 - **Architecture:** six styles (*modern, medieval, japanese, cyberpunk, nordic,
-  industrial*), each with its own walls, windows, roofs and details: parapets, rooftop
-  plant, water tanks, solar panels, balconies, mullions, chimneys, timber framing. Glass
-  reflects the sky by day and windows light up after dark. New buildings rise with a
-  cubic-bezier curve.
+  industrial*), and fourteen kinds of facade between them and the regions of real places. Each
+  has its own walls, windows, roofs and details: parapets, rooftop plant, water tanks, solar
+  panels, balconies, mullions, chimneys, timber framing. After dark, warm rooms with depth show
+  behind the windows. New buildings rise with a cubic-bezier curve.
+- **Surfaces:** every material has its own generated color, relief, roughness and occlusion.
+  Glass, metal and wet asphalt shine; brick, concrete and stone stay matt. Shade gathers along
+  the foot of walls, at curbs, in window reveals and under parapets.
 - **Plants:** trees grow from a branching structure with bark and leaf clusters, in several
   shapes per species and three levels of detail. Grass is instanced tufts. Wind moves both
-  in gusts of drifting noise, and it is shorter beside streets.
+  in gusts of drifting noise, and leaves and blades glow when the sun stands behind them.
+- **Water:** ripples in two layers, waves that break at the shore, a bed that shows through
+  where it is shallow, with moving caustics, and mirrored houses and trees.
 - **Light:** seven presets (*midday, dawn, sunset, night, overcast, rainy evening,
   cyberpunk night*) set the sun, sky scattering, clouds, haze, stars, exposure, window
-  glow and street lighting. Soft shadows follow the view, and reflections come from the same
-  sky. Weather: rain, snow, fireflies, embers.
+  glow and street lighting. Haze lies thicker in low ground. Soft shadows follow the view, and
+  reflections come from the same sky. Weather: rain, snow, fireflies, embers.
+- **Camera:** ACES filmic tone mapping in every light. On *Balanced* and *Quality* also sunbeams,
+  a glow that only lamps, headlights and lit windows have, and fine film grain; on *Quality* a
+  slight depth of field.
 - **Materials:** scene-wide overrides (marble, dark walnut, concrete, sandstone,
   obsidian, copper) that re-skin every building; *As the style has them* restores them.
 
@@ -431,14 +456,20 @@ src/
     workspace/       Top bar, tool rail, panels, place dialog, assistant, palette, telemetry
   three/             R3F scene graph
     world-scene.tsx  A generated world with its light, weather and street life
-    architecture.ts  Buildings: facades, roofs and details per style
-    road-geometry.ts Pavement, markings, curbs, sidewalks, junctions, bridges
+    architecture.ts  Buildings: shapes, roofs and details; facades.ts shades their walls
+    road-geometry.ts Pavement, markings, curbs, sidewalks, junctions; road-structures.ts
+                     adds bridges, walls and stairs
     foliage.ts       Branching trees; grass.tsx, vegetation.tsx place them
     traffic.tsx      Cars and people; the driving model is lib/traffic.ts
-    shaders.ts       Wind, construction, lamp light and tone mapping
+    water.tsx        Ripples, foam, caustics and the mirror
+    textures.ts      Generates every texture: color, relief, roughness, occlusion
+    shaders.ts       Haze, wind, construction, lamp light and wet streets
+    film.tsx         Post-processing: sunbeams, glow, depth of field, tone mapping, grain
   lib/
-    worldgen/        The pure generation pipeline (heightfield → town → grading → trees),
-                     and place.ts for real terrain and footprints
+    worldgen/        The pure generation pipeline (heightfield → town → grading → trees);
+                     place.ts builds real terrain and footprints, regions.ts knows what
+                     buildings look like around the world
+    map-reading.ts   Reads the picture of a map: drawings in map-inks.ts, photos in map-photo.ts
     geo.ts           Coordinates, projections, fitting labels to positions
     noise.ts rng.ts  Seeded simplex/fBm/ridged noise, mulberry32 PRNG
     bus.ts           Typed event bus + per-frame runtime values (kept out of React state)
@@ -447,7 +478,7 @@ src/
                      IndexedDB, Ollama client + command protocol, exporters, share format
   stores/            Zustand: project (world + undo/redo + logs), UI layout, chat
   hooks/             Keyboard shortcuts, debounced autosave, the generated world
-  workers/           Map-classification Web Worker (main-thread fallback included)
+  workers/           Web Worker that reads map pictures (main-thread fallback included)
   config/            Design constants, presets, world/prompt templates, action registry
   types/             Strict shared TypeScript types
 tests/               Unit and regression tests, run on the real modules
@@ -474,12 +505,23 @@ Design decisions worth knowing:
 ## Performance
 
 - Buildings are merged by material, and trees, grass, cars, people and lamps are
-  **instanced**. The default city takes about 80 to 115 draw calls and 0.8 to 1.3 million
-  triangles on *Balanced*, shadow pass included.
-- Three quality tiers (*Mobile, Balanced, Quality*) set the resolution, shadows, tree
-  detail, grass and traffic. Phones start on *Mobile*.
-- An **auto-governor** steps the quality down once and logs it when FPS stays below ~27 for
+  **instanced**. The default city takes about 115 draw calls and 1.5 million triangles on
+  *Balanced*, shadow pass and post-processing included.
+- Three quality tiers set how much is drawn. Phones start on *Mobile*.
+
+  | | Mobile | Balanced | Quality |
+  |---|---|---|---|
+  | Pixels per screen point, at most | 1 | 1.5 | 2 |
+  | Shadows | off | soft | soft, finer |
+  | Post-processing | off | on, 2 samples per pixel | on, 4 samples per pixel, depth of field |
+  | Mirror on the water | the sky only | 40% resolution | 60% resolution |
+  | Grass tufts | none | 30,000 | 64,000 |
+  | Cars and people, at most | 24 and 0 | 70 and 60 | 120 and 130 |
+
+- An **auto-governor** steps the quality down a tier and logs it when FPS stays below ~27 for
   five seconds.
+- The mirror is drawn only while water fills enough of the picture to notice. All shaders are
+  compiled together before the first picture, instead of one after the other while it is drawn.
 - Shadows cover only what is in view, distant trees drop to simpler models, geometry and
   textures are disposed on regeneration, and generated worlds are cached.
 
@@ -508,7 +550,7 @@ Design decisions worth knowing:
 | `npm run build` | Type-checked, linted production build |
 | `npm run start` | Serve the production build |
 | `npm run lint` | ESLint |
-| `npm test` | Tests for real places, streets, traffic, persistence, exports, camera controls and adaptive quality |
+| `npm test` | Tests for real places, ground, buildings, map reading, streets, traffic, persistence, exports, camera controls and adaptive quality |
 | `npm run format` | Prettier over `src/` |
 
 ---

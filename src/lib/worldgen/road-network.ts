@@ -1,4 +1,7 @@
+import { insideRings, offsetRing } from '@/lib/polygon';
 import type { RoadJunction, RoadPolyline } from '@/types/world';
+import { CURB_WIDTH } from './grading';
+import { along, cornersOf, lengthOf, runsOf, scatter } from './near';
 
 type Point = [number, number];
 const EPS = 0.01;
@@ -213,7 +216,45 @@ export function buildSharedNodeNetwork(raw: RoadPolyline[], corner?: number): Ne
   });
   const network = assemble(lines, lengths, cuts, nodes, (node) => node, corner);
   // Footpaths run up to the street and stop; they need no paved junction.
-  return { ...network, ribbons: network.ribbons.concat(paths) };
+  return { ...network, ribbons: network.ribbons.concat(besideStreets(paths, network)) };
+}
+
+/** Footpaths without the stretches that lie on a carriageway or its sidewalk. */
+function besideStreets(paths: RoadPolyline[], { ribbons, junctions }: Network): RoadPolyline[] {
+  const edgeOf = (road: RoadPolyline) =>
+    road.width / 2 + (road.walk ? CURB_WIDTH + road.walk - 0.1 : 0);
+  const streets = scatter(
+    ribbons
+      .filter((road) => road.deck === undefined)
+      .flatMap((road) => along(road.pts, 2).map((spot) => ({ ...spot, half: edgeOf(road) }))),
+    18,
+  );
+  const crossings = scatter(
+    junctions.map(({ x, z, ring, arms = [] }) => {
+      const walk = Math.max(0, ...arms.map((arm) => ribbons[arm.ribbon].walk ?? 0));
+      return { x, z, ring: walk ? offsetRing(ring, -CURB_WIDTH - walk) : ring };
+    }),
+    30,
+  );
+  const onStreet = (x: number, z: number) =>
+    streets(x, z).some(
+      (s) =>
+        Math.abs((x - s.x) * s.dx + (z - s.z) * s.dz) < 1.4 &&
+        Math.abs((z - s.z) * s.dx - (x - s.x) * s.dz) < s.half,
+    ) || crossings(x, z).some((j) => insideRings(x, z, [j.ring]));
+  return paths.flatMap((path) => {
+    if (path.deck !== undefined) return [path];
+    const spots = along(path.pts, 0.5);
+    const free = spots.map(({ x, z }) => !onStreet(x, z));
+    if (free.every(Boolean)) return [path];
+    return runsOf(free)
+      .map(([i, j]) => ({
+        ...path,
+        // Only the ends moved: in between, the path keeps the corners it was mapped with.
+        pts: cornersOf(spots.slice(i, j + 1)),
+      }))
+      .filter((piece) => lengthOf(piece.pts) > 4);
+  });
 }
 
 /** Maps split a street wherever any detail changes. Rejoin pieces that look the same. */

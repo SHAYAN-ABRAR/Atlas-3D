@@ -3,10 +3,10 @@
 import { GizmoHelper, GizmoViewport, Grid } from '@react-three/drei';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { useControls } from 'leva';
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { useGeneratedWorld } from '@/hooks/use-generated-world';
-import { QUALITY_LEVELS } from '@/config/constants';
+import { QUALITY_LEVELS, type QualityLevel } from '@/config/constants';
 import { on, viewportRuntime } from '@/lib/bus';
 import { AdaptiveQuality } from '@/lib/render-quality';
 import { captureScreenshot, exportGLTF, exportOBJ } from '@/services/exporters';
@@ -14,6 +14,8 @@ import { useProjectStore } from '@/stores/project-store';
 import { useUIStore } from '@/stores/ui-store';
 import type { GeneratedWorld } from '@/types/world';
 import { CameraRig } from './camera-rig';
+import { Compile } from './compile';
+import { Film } from './film';
 import { SCENE_TONE_MAPPING } from './shaders';
 import { WorldScene } from './world-scene';
 
@@ -195,12 +197,16 @@ export default function Viewport() {
   const layers = useUIStore((s) => s.layers);
   const q = QUALITY_LEVELS[quality];
   const worldRef = useRef<THREE.Group>(null);
+  /** Every quality level needs its own shaders, and there is no picture before they are compiled. */
+  const [compiled, setCompiled] = useState<QualityLevel>();
 
   return (
     <div id="viewport-canvas-wrap" className="absolute inset-0">
       <Canvas
-        shadows
-        dpr={[1, q.dpr]}
+        shadows="soft"
+        // Resizing empties the canvas, so that waits for the first new picture too.
+        dpr={[1, QUALITY_LEVELS[compiled ?? quality].dpr]}
+        frameloop={compiled === quality ? 'always' : 'never'}
         gl={{
           antialias: true,
           preserveDrawingBuffer: true,
@@ -230,7 +236,8 @@ export default function Viewport() {
         )}
         <CameraRig gen={gen} waterEnabled={world.water.enabled && layers.water} />
         {showGizmo && (
-          <GizmoHelper alignment="top-right" margin={[52, 52]}>
+          // At priority 1 it would draw the whole scene itself, over the finished picture.
+          <GizmoHelper alignment="top-right" margin={[52, 52]} renderPriority={q.film ? 2 : 1}>
             <GizmoViewport
               axisColors={['#c26e5a', '#7d9b6a', '#6a84a8']}
               labelColor="#c9ccd1"
@@ -238,10 +245,12 @@ export default function Viewport() {
             />
           </GizmoHelper>
         )}
+        {q.film > 0 && <Film focus={q.focus} samples={q.film} />}
         <PerfTracker />
         <PointerProbe gen={gen} />
         <ViewportBus worldRef={worldRef} />
         <ViewportTuning />
+        <Compile key={quality} film={q.film > 0} onReady={() => setCompiled(quality)} />
       </Canvas>
     </div>
   );

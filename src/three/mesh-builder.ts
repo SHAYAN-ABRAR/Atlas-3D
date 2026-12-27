@@ -9,19 +9,26 @@ export function rgb(hex: string, scale = 1): Rgb {
   return [c.r * scale, c.g * scale, c.b * scale];
 }
 
+/** For `edge`: no corner anywhere near. */
+export const NO_EDGE = 1000;
+
 class Floats {
   data: Float32Array;
   length = 0;
   constructor(capacity = 4096) {
     this.data = new Float32Array(capacity);
   }
-  push(...values: number[]) {
-    if (this.length + values.length > this.data.length) {
+  /** Two to four numbers. A list would be simpler, and slow: millions are written. */
+  push(a: number, b: number, c?: number, d?: number) {
+    if (this.length + 4 > this.data.length) {
       const grown = new Float32Array(this.data.length * 2);
       grown.set(this.data);
       this.data = grown;
     }
-    for (const v of values) this.data[this.length++] = v;
+    this.data[this.length++] = a;
+    this.data[this.length++] = b;
+    if (c !== undefined) this.data[this.length++] = c;
+    if (d !== undefined) this.data[this.length++] = d;
   }
 }
 
@@ -33,6 +40,7 @@ class Floats {
  * `surface` carries roughness, metalness, glow and tint mask per vertex, so
  * metal, glass, rubber and paint can share one draw call. `grow` drives the
  * construction animation: ground height, full height, delay, start fraction.
+ * `edge` carries the distances to the left and right end of a wall.
  */
 export class MeshBuilder {
   private position = new Floats();
@@ -41,6 +49,7 @@ export class MeshBuilder {
   private color = new Floats();
   private surfaces = new Floats();
   private grows = new Floats();
+  private edges = new Floats();
   private index: number[] = [];
   private count = 0;
   private ox = 0;
@@ -51,8 +60,9 @@ export class MeshBuilder {
 
   surface: [number, number, number, number] = [0.85, 0, 0, 0];
   grow: [number, number, number, number] = [0, 0, 0, 1];
+  edge: [number, number] = [NO_EDGE, NO_EDGE];
 
-  constructor(private options: { surface?: boolean; grow?: boolean } = {}) {}
+  constructor(private options: { surface?: boolean; grow?: boolean; edge?: boolean } = {}) {}
 
   get empty() {
     return this.count === 0;
@@ -73,6 +83,17 @@ export class MeshBuilder {
     return this;
   }
 
+  /** Continues in the frame of another mesh. */
+  follow(other: MeshBuilder): this {
+    this.ox = other.ox;
+    this.oy = other.oy;
+    this.oz = other.oz;
+    this.c = other.c;
+    this.s = other.s;
+    this.grow = other.grow;
+    return this;
+  }
+
   /** Roughness, metalness, glow and tint mask for the faces that follow. */
   material(roughness: number, metalness = 0, glow = 0, tint = 0): this {
     this.surface = [roughness, metalness, glow, tint];
@@ -89,8 +110,10 @@ export class MeshBuilder {
     this.normal.push(n[0] * c + n[2] * s, n[1], -n[0] * s + n[2] * c);
     this.uv.push(u, v);
     this.color.push(color[0], color[1], color[2]);
-    if (this.options.surface) this.surfaces.push(...this.surface);
-    if (this.options.grow) this.grows.push(...this.grow);
+    const { surface, grow, edge } = this;
+    if (this.options.surface) this.surfaces.push(surface[0], surface[1], surface[2], surface[3]);
+    if (this.options.grow) this.grows.push(grow[0], grow[1], grow[2], grow[3]);
+    if (this.options.edge) this.edges.push(edge[0], edge[1]);
     return this.count++;
   }
 
@@ -108,12 +131,22 @@ export class MeshBuilder {
     uv: [number, number, number, number] = [0, 0, 1, 1],
     normal?: Vec3,
   ) {
-    const n = normal ?? faceNormal(a, b, d);
+    const n = normal ?? quadNormal(a, b, c, d);
+    if (!n) return;
     const i = this.vertex(a, n, uv[0], uv[1], color);
     this.vertex(b, n, uv[2], uv[1], color);
     this.vertex(c, n, uv[2], uv[3], color);
     this.vertex(d, n, uv[0], uv[3], color);
     this.index.push(i, i + 1, i + 2, i, i + 2, i + 3);
+  }
+
+  /** One triangle, counter-clockwise seen from the front. */
+  triangleUp(a: Vec3, b: Vec3, c: Vec3, color: Rgb) {
+    const n = faceNormal(a, b, c);
+    const i = this.vertex(a, n, 0, 0, color);
+    this.vertex(b, n, 1, 0, color);
+    this.vertex(c, n, 0.5, 1, color);
+    this.index.push(i, i + 1, i + 2);
   }
 
   /** A quad whose winding is fixed up so it faces roughly along `toward`. */
@@ -126,7 +159,8 @@ export class MeshBuilder {
     color: Rgb,
     uv?: [number, number, number, number],
   ) {
-    const n = faceNormal(a, b, d);
+    const n = quadNormal(a, b, c, d);
+    if (!n) return;
     if (n[0] * toward[0] + n[1] * toward[1] + n[2] * toward[2] >= 0)
       this.quad(a, b, c, d, color, uv);
     else this.quad(b, a, d, c, color, uv && [uv[2], uv[1], uv[0], uv[3]]);
@@ -253,6 +287,45 @@ export class MeshBuilder {
     }
   }
 
+  /**
+   * A smooth skin over closed rings of points, all with the same number of
+   * points, seen from outside when they run counter-clockwise against the
+   * direction the rings follow each other in. Both ends are closed flat.
+   */
+  loft(rings: Vec3[][], color: Rgb) {
+    const n = rings[0].length;
+    const at = (r: number, k: number) => rings[r][(k + n) % n];
+    const last = rings.length - 1;
+    const first = this.count;
+    rings.forEach((ring, r) =>
+      ring.forEach((p, k) => {
+        const normal = faceNormal(
+          [0, 0, 0],
+          minus(at(r, k + 1), at(r, k - 1)),
+          minus(at(Math.min(last, r + 1), k), at(Math.max(0, r - 1), k)),
+        );
+        this.vertex(p, normal, k / n, r / last, color);
+      }),
+    );
+    for (let r = 0; r < last; r++)
+      for (let k = 0; k < n; k++) {
+        const [a, b] = [first + r * n + k, first + r * n + ((k + 1) % n)];
+        this.index.push(a, b, b + n, a, b + n, a + n);
+      }
+    for (const r of [0, last]) {
+      const ring = rings[r];
+      const out = r
+        ? faceNormal(ring[0], ring[Math.floor(n / 3)], ring[Math.floor((2 * n) / 3)])
+        : null;
+      const back = faceNormal(ring[0], ring[Math.floor((2 * n) / 3)], ring[Math.floor(n / 3)]);
+      const rim = this.count;
+      ring.forEach((p) => this.vertex(p, out ?? back, 0, 0, color));
+      for (let k = 1; k + 1 < n; k++)
+        if (r) this.index.push(rim, rim + k, rim + k + 1);
+        else this.index.push(rim, rim + k + 1, rim + k);
+    }
+  }
+
   build(): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry();
     const set = (name: string, source: Floats, size: number) =>
@@ -263,9 +336,22 @@ export class MeshBuilder {
     set('color', this.color, 3);
     if (this.options.surface) set('aSurface', this.surfaces, 4);
     if (this.options.grow) set('aGrow', this.grows, 4);
+    if (this.options.edge) set('aEdge', this.edges, 2);
     g.setIndex(this.index);
     return g;
   }
+}
+
+const minus = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+/**
+ * Taken across both diagonals, so a quad with one side pinched to a point still
+ * has a normal. Null when nothing is left of it: a shader turns a normal
+ * without length into an invalid pixel.
+ */
+function quadNormal(a: Vec3, b: Vec3, c: Vec3, d: Vec3): Vec3 | null {
+  const n = faceNormal([0, 0, 0], minus(c, a), minus(d, b));
+  return n[0] || n[1] || n[2] ? n : null;
 }
 
 export function faceNormal(a: Vec3, b: Vec3, c: Vec3): Vec3 {

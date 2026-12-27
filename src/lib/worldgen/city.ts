@@ -1,4 +1,5 @@
-import { BUILDING_STYLES } from '@/config/constants';
+import { BASE_ROAD_WIDTH, BUILDING_STYLES } from '@/config/constants';
+import type { Point } from '@/lib/polygon';
 import { mulberry32, type Rng } from '@/lib/rng';
 import { clamp, lerp } from '@/lib/utils';
 import type {
@@ -8,8 +9,9 @@ import type {
   RoadSegment,
   WorldState,
 } from '@/types/world';
+import { settleBridges, stopAtShores } from './bridges';
 import { CURB_WIDTH, SIDEWALK_WIDTH } from './grading';
-import { placeBuildings, placeStreets } from './place';
+import { faceStreets, outlineOf, placeBuildings, placeStreets } from './place';
 import { vectorizeRoads } from './roads';
 import { buildJunctionNetwork, buildSharedNodeNetwork } from './road-network';
 
@@ -24,9 +26,10 @@ export interface CityGenResult {
 
 type Sampler = (x: number, z: number) => number;
 
-const BASE_ROAD_WIDTH = 6.2;
 /** Curb radius at street corners. */
 const CORNER_RADIUS = 3;
+/** Buildings on small lots of a map are at most this many times as tall as they are wide. */
+const SLIMMEST = 8;
 /** Styles whose streets are packed earth: no curbs, markings or motor traffic. */
 export const UNPAVED_STYLES: ReadonlySet<string> = new Set(['medieval', 'nordic']);
 
@@ -49,6 +52,7 @@ export function generateCity(
   sampler: Sampler,
   waterLevel: number,
   size: number,
+  waterAt: Sampler = () => waterLevel,
 ): CityGenResult {
   if (!world.city.enabled) return { roads: [], polylines: [], junctions: [], buildings: [] };
 
@@ -56,12 +60,15 @@ export function generateCity(
   const analysis = world.map.enabled ? world.map.analysis : null;
   const paved = !UNPAVED_STYLES.has(world.city.style);
   const corner = paved ? CORNER_RADIUS : undefined;
-  if (analysis?.geo) {
+  // Where the map shows single buildings, they stand where they are drawn.
+  if (analysis?.geo || analysis?.footprints) {
     const buildings = placeBuildings(world, analysis, sampler, size);
     const centerlines = placeStreets(world, analysis, buildings, size);
+    settleBridges(centerlines, sampler, waterAt, size);
+    faceStreets(buildings, centerlines);
     const net = buildSharedNodeNetwork(centerlines, corner);
     return {
-      roads: polylinesToSegments(centerlines.filter((line) => !line.deck)),
+      roads: polylinesToSegments(centerlines.filter((line) => line.deck === undefined)),
       polylines: net.ribbons,
       centerlines,
       junctions: net.junctions,
@@ -83,8 +90,11 @@ export function generateCity(
   result.junctions = net.junctions;
   // Lots from independent rings/frontages must also clear every crossing street.
   const margin = paved && world.roads.sidewalks ? CURB_WIDTH + SIDEWALK_WIDTH + 0.2 : 0.8;
+  const dry = ([x, z]: Point) => !world.water.enabled || sampler(x, z) > waterLevel + 0.15;
   result.buildings = result.buildings.filter(
-    (building) => !result.roads.some((road) => roadIntersectsLot(building, road, margin)),
+    (building) =>
+      !result.roads.some((road) => roadIntersectsLot(building, road, margin)) &&
+      outlineOf(building).every(dry),
   );
   return result;
 }
@@ -185,7 +195,7 @@ function generateGrid(
   size: number,
   rng: Rng,
 ): CityGenResult {
-  const polylines: RoadPolyline[] = [];
+  const plan: RoadPolyline[] = [];
   const buildings: BuildingInstance[] = [];
   const R = (world.city.extent * size) / 2;
   const roadW = BASE_ROAD_WIDTH * world.roads.widthScale;
@@ -197,14 +207,14 @@ function generateGrid(
   const far = lines.length > 1 ? lines[lines.length - 1] : R;
 
   for (const p of lines) {
-    polylines.push({
+    plan.push({
       pts: [
         [p, -R],
         [p, far],
       ],
       width: roadW,
     });
-    polylines.push({
+    plan.push({
       pts: [
         [-R, p],
         [far, p],
@@ -212,6 +222,8 @@ function generateGrid(
       width: roadW,
     });
   }
+  const polylines = world.water.enabled ? stopAtShores(plan, sampler, waterLevel) : plan;
+  const roads = polylinesToSegments(polylines);
 
   const margin = roadW / 2 + 2.5;
   const styleDef = BUILDING_STYLES[world.city.style];
@@ -233,7 +245,7 @@ function generateGrid(
           const p = world.city.density * 1.3 * (1.05 - r * r * 0.55);
           if (rng() > p) continue;
           const y = suitable(sampler, waterLevel, cx, cz);
-          if (y === null) continue;
+          if (y === null || !roads.some((road) => toRoad(road, cx, cz) < spacing * 0.6)) continue;
           // Entrances face the nearest side of the block.
           const ox = cx - (lines[bi] + spacing / 2);
           const oz = cz - (lines[bj] + spacing / 2);
@@ -244,7 +256,14 @@ function generateGrid(
       }
     }
   }
-  return { roads: polylinesToSegments(polylines), polylines, junctions: [], buildings };
+  return { roads, polylines, junctions: [], buildings };
+}
+
+/** Distance from the middle of a street. */
+function toRoad({ ax, az, bx, bz }: RoadSegment, x: number, z: number): number {
+  const [dx, dz] = [bx - ax, bz - az];
+  const t = clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0, 1);
+  return Math.hypot(x - ax - dx * t, z - az - dz * t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -258,7 +277,7 @@ function generateRadial(
   size: number,
   rng: Rng,
 ): CityGenResult {
-  const polylines: RoadPolyline[] = [];
+  const plan: RoadPolyline[] = [];
   const organic = world.city.layout === 'organic';
   const medieval = world.city.style === 'medieval';
   const R = (world.city.extent * size) / 2;
@@ -279,7 +298,7 @@ function generateRadial(
       const rr = r * (1 + Math.sin(a * 3 + phase) * wobble);
       ringPts.push([Math.cos(a) * rr, Math.sin(a) * rr]);
     }
-    polylines.push({ pts: ringPts, width: roadW });
+    plan.push({ pts: ringPts, width: roadW });
     rings.push(r);
   }
 
@@ -303,9 +322,9 @@ function generateRadial(
   if (rings.length > 1)
     for (let sIdx = 0; sIdx < spokes; sIdx++) {
       const a = spokeOffset + (sIdx / spokes) * Math.PI * 2 + (organic ? (rng() - 0.5) * 0.4 : 0);
-      const from = onRing(polylines[0], a);
-      const to = onRing(polylines[rings.length - 1], a);
-      polylines.push({
+      const from = onRing(plan[0], a);
+      const to = onRing(plan[rings.length - 1], a);
+      plan.push({
         pts: [
           [Math.cos(a) * from, Math.sin(a) * from],
           [Math.cos(a) * to, Math.sin(a) * to],
@@ -314,6 +333,7 @@ function generateRadial(
       });
     }
 
+  const polylines = world.water.enabled ? stopAtShores(plan, sampler, waterLevel) : plan;
   const buildings: BuildingInstance[] = [];
   const centre = suitable(sampler, waterLevel, 0, 0);
   if (centre !== null && medieval) {
@@ -486,18 +506,20 @@ function generateFromMap(
     : vectorizeRoads(cells, mw, mh).map((line) => ({ pts: line.map(toWorld), width: roadW }));
   const roads = polylinesToSegments(polylines);
 
-  // Buildings: aggregate 2×2 analysis cells into lots so built areas read as
-  // city blocks rather than one tower per classified pixel.
+  // Buildings: aggregate analysis cells into 48 lots across the map, so built
+  // areas read as city blocks rather than one tower per classified pixel.
+  const lotCells = Math.max(2, Math.round(mw / 48));
   let builtCells = 0;
   for (const c of cells) if (c === 4) builtCells++;
   const globalDensity = builtCells / cells.length;
 
-  // Fraction of building cells in an 11×11 neighborhood around (x, z).
+  // Fraction of building cells in a neighborhood of about 5×5 lots around (x, z).
+  const reach = Math.round(lotCells * 2.5);
   const localDensity = (x: number, z: number): number => {
     let n = 0;
     let total = 0;
-    for (let dz = -5; dz <= 5; dz++)
-      for (let dx = -5; dx <= 5; dx++) {
+    for (let dz = -reach; dz <= reach; dz++)
+      for (let dx = -reach; dx <= reach; dx++) {
         const cx = x + dx;
         const cz = z + dz;
         if (cx < 0 || cz < 0 || cx >= mw || cz >= mh) continue;
@@ -569,15 +591,13 @@ function generateFromMap(
 
   // Interior lots fill the courtyards behind the rows, downweighted so the
   // street wall stays the dominant form.
-  const lotLimit = Math.min(cellW, cellH) * 1.7;
-  for (let bz = 0; bz + 1 < mh; bz += 2) {
-    for (let bx = 0; bx + 1 < mw; bx += 2) {
+  const lotLimit = Math.min(cellW, cellH) * lotCells * 0.85;
+  for (let bz = 0; bz + lotCells <= mh; bz += lotCells) {
+    for (let bx = 0; bx + lotCells <= mw; bx += lotCells) {
       let filled = 0;
-      if (at(bx, bz) === 4) filled++;
-      if (at(bx + 1, bz) === 4) filled++;
-      if (at(bx, bz + 1) === 4) filled++;
-      if (at(bx + 1, bz + 1) === 4) filled++;
-      if (filled < 2) continue;
+      for (let dz = 0; dz < lotCells; dz++)
+        for (let dx = 0; dx < lotCells; dx++) if (at(bx + dx, bz + dz) === 4) filled++;
+      if (filled < lotCells ** 2 / 2) continue;
       const d01 = localDensity(bx, bz);
       // A stray classified speck in otherwise open ground is noise, not a
       // building — real lots sit inside genuinely built-up fabric.
@@ -586,8 +606,8 @@ function generateFromMap(
       // so uniform urban fabric stays mid-rise and only real cores get towers.
       const centrality = clamp((d01 - globalDensity) * 2 + 0.25, 0, 0.9);
       lots.push({
-        x: toWorldX(bx + 0.5),
-        z: toWorldZ(bz + 0.5),
+        x: toWorldX(bx + (lotCells - 1) / 2),
+        z: toWorldZ(bz + (lotCells - 1) / 2),
         rotation: 0,
         centrality,
         weight: (0.25 + 0.75 * d01) * 0.35,
@@ -645,7 +665,7 @@ function generateFromMap(
     // follows the source image instead of uniform sprinkling.
     if (rng() > (lot.weight * budget) / Math.max(1e-6, totalWeight)) continue;
     // Row lots stay crisp; interior lots keep the organic jitter.
-    const jitter = lot.rotation === 0 && lot.limit === lotLimit ? cellW * 0.5 : 1.2;
+    const jitter = lot.rotation === 0 && lot.limit === lotLimit ? (cellW * lotCells) / 4 : 1.2;
     const cx = lot.x + (rng() - 0.5) * jitter;
     const cz = lot.z + (rng() - 0.5) * jitter;
     if (!isFree(cx, cz)) continue;
@@ -654,9 +674,12 @@ function generateFromMap(
     const y = suitable(sampler, waterLevel, cx, cz);
     if (y === null) continue;
     occupy(cx, cz);
-    buildings.push(
-      makeBuilding(world, rng, cx, cz, y, lot.rotation, lot.centrality, Math.min(lot.limit, room)),
-    );
+    const limit = Math.min(lot.limit, room);
+    const b = makeBuilding(world, rng, cx, cz, y, lot.rotation, lot.centrality, limit);
+    // Many of these lots are small, and a tower needs ground to stand on.
+    const floors = Math.floor((SLIMMEST * Math.min(b.w, b.d)) / styleDef.floorHeight);
+    b.h = Math.min(b.h, floors * styleDef.floorHeight);
+    buildings.push(b);
   }
 
   // Fall back to a small procedural district when the map has no built areas.

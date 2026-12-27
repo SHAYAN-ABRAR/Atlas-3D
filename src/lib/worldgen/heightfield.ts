@@ -1,7 +1,7 @@
 import { SimplexNoise } from '@/lib/noise';
 import { mulberry32 } from '@/lib/rng';
 import { clamp, lerp } from '@/lib/utils';
-import type { WorldState } from '@/types/world';
+import type { MapAnalysis, WorldState } from '@/types/world';
 
 export interface HeightfieldResult {
   heights: Float32Array;
@@ -101,29 +101,18 @@ export function buildHeightfield(world: WorldState, res: number, size: number): 
   const waterLevel = amp * clamp(world.terrain.waterLevel, 0, 0.95);
   const analysis = world.map.enabled ? world.map.analysis : null;
 
-  // Uploaded map guidance: water cells sink, built cells settle onto a plateau.
-  const guided = (u: number, v: number): number => {
-    const h = raw(u, v);
-    if (!analysis) return h;
-    const mx = clamp(Math.floor((u + 0.5) * analysis.width), 0, analysis.width - 1);
-    const mz = clamp(Math.floor((v + 0.5) * analysis.height), 0, analysis.height - 1);
-    const cls = analysis.cells[mz * analysis.width + mx];
-    if (cls === 1) return Math.min(h, waterLevel - amp * 0.08 - 1.5);
-    if (cls === 3 || cls === 4) {
-      const plateau = Math.max(waterLevel + amp * 0.06 + 1, amp * 0.34);
-      return lerp(h, plateau, 0.8);
-    }
-    // The map says dry ground here — terrain noise must never dip into
-    // phantom lakes the source image doesn't have.
-    return Math.max(h, waterLevel + 0.7);
-  };
+  const guided = analysis ? followMap(raw, analysis, waterLevel, amp, size) : raw;
 
   for (let iz = 0; iz < res; iz++)
     for (let ix = 0; ix < res; ix++)
       heights[iz * res + ix] = guided(ix / (res - 1) - 0.5, iz / (res - 1) - 0.5);
 
   // Rivers are procedural flavor — an uploaded map dictates its own water.
-  if (!analysis) carveRivers(world, heights, res, size, waterLevel);
+  if (!analysis) {
+    carveRivers(world, heights, res, size, waterLevel);
+    if (world.city.enabled)
+      fillPuddles(heights, res, size, waterLevel, (world.city.extent * size) / 2);
+  }
   return {
     heights,
     waterLevel,
@@ -131,6 +120,149 @@ export function buildHeightfield(world: WorldState, res: number, size: number): 
     apronAt: (x, z) => guided(x / size, z / size),
     seaLevelOffset: 0,
   };
+}
+
+/**
+ * How strongly some classes of a map show around a spot, 0..1, without the steps of its cells.
+ * Past the map's edge its border carries on, more and more averaged along it: seas go on, rivers and islands end.
+ */
+export function maskOf(
+  { cells, width, height }: MapAnalysis,
+  shows: (cls: number) => boolean,
+  rounds: number,
+): (gx: number, gz: number) => number {
+  let mask = Float32Array.from(cells, (c) => (shows(c) ? 1 : 0));
+  for (let round = 0; round < rounds; round++) {
+    const next = new Float32Array(mask.length);
+    for (let z = 0; z < height; z++)
+      for (let x = 0; x < width; x++) {
+        let sum = 0;
+        for (let dz = -1; dz <= 1; dz++)
+          for (let dx = -1; dx <= 1; dx++)
+            sum += mask[clamp(z + dz, 0, height - 1) * width + clamp(x + dx, 0, width - 1)];
+        next[z * width + x] = sum / 9;
+      }
+    mask = next;
+  }
+  const at = (gx: number, gz: number) => {
+    const x = clamp(gx - 0.5, 0, width - 1.001);
+    const z = clamp(gz - 0.5, 0, height - 1.001);
+    const ix = Math.floor(x);
+    const iz = Math.floor(z);
+    const fx = x - ix;
+    const fz = z - iz;
+    const i = iz * width + ix;
+    return (
+      (mask[i] * (1 - fx) + mask[i + 1] * fx) * (1 - fz) +
+      (mask[i + width] * (1 - fx) + mask[i + width + 1] * fx) * fz
+    );
+  };
+  // The border as one line round the map, clockwise, so a corner sees what is on both its sides.
+  const rim: number[] = [];
+  for (let x = 0; x < width; x++) rim.push(mask[x]);
+  for (let z = 0; z < height; z++) rim.push(mask[z * width + width - 1]);
+  for (let x = width - 1; x >= 0; x--) rim.push(mask[(height - 1) * width + x]);
+  for (let z = height - 1; z >= 0; z--) rim.push(mask[z * width]);
+  const sums = [0];
+  rim.forEach((m, i) => sums.push(sums[i] + m));
+  const upTo = (t: number) => {
+    const laps = Math.floor(t / rim.length);
+    const rest = t - laps * rim.length;
+    const i = Math.floor(rest);
+    return laps * sums[rim.length] + sums[i] + (rest - i) * (rim[i] ?? 0);
+  };
+  return (gx, gz) => {
+    const past = Math.max(-gx, gx - width, -gz, gz - height);
+    if (past <= 0) return at(gx, gz);
+    const [x, z] = [clamp(gx, 0, width), clamp(gz, 0, height)];
+    const t =
+      z === 0 ? x : x === width ? width + z : z === height ? 2 * width + height - x : rim.length - z;
+    const by = 0.5 + Math.min(past * 0.4, width * 0.15);
+    const share = (upTo(t + by) - upTo(t - by)) / (2 * by);
+    // Shores stay as narrow out there, and a coast that reaches the map at its corner goes straight on.
+    return clamp(share + Math.min(1, past / 10) * (3 * (share - 0.5) + 0.15), 0, 1);
+  };
+}
+
+/**
+ * Terrain under a map read from a picture: water lies where it is drawn, towns
+ * stand on level ground, and the land comes down to its shores.
+ */
+function followMap(
+  raw: (u: number, v: number) => number,
+  analysis: MapAnalysis,
+  waterLevel: number,
+  amp: number,
+  size: number,
+) {
+  const { width, height } = analysis;
+  // Rounds of blurring that spread a mask over so many metres.
+  const over = (metres: number) => Math.max(2, Math.round(((metres * width) / size) ** 2 / 2));
+  const wet = maskOf(analysis, (c) => c === 1, 2);
+  const shore = maskOf(analysis, (c) => c === 1, over(14));
+  const town = maskOf(analysis, (c) => c === 3 || c === 4, over(12));
+  const plateau = Math.max(waterLevel + amp * 0.06 + 1, amp * 0.34);
+  return (u: number, v: number): number => {
+    const gx = (u + 0.5) * width;
+    const gz = (v + 0.5) * height;
+    let h = lerp(raw(u, v), plateau, 0.8 * smoothstep(0.05, 0.4, town(gx, gz)));
+    // Dry ground on the map never dips into a lake the map does not have.
+    const low = waterLevel + 0.7;
+    h = low + Math.max(0, h - low) * smoothstep(0.45, 0.02, shore(gx, gz));
+    const depth = amp * 0.08 + 1.5;
+    const water = wet(gx, gz);
+    const bed = waterLevel - 0.7 - (depth - 0.7) * smoothstep(0.55, 1, water);
+    return lerp(h, bed, smoothstep(0.36, 0.62, water));
+  };
+}
+
+/** Nobody builds a quay round a puddle: hollows with less water than this, in m², are filled before a town goes up. */
+const PUDDLE = 300;
+
+function fillPuddles(
+  heights: Float32Array,
+  res: number,
+  size: number,
+  waterLevel: number,
+  reach: number,
+) {
+  const cell = size / (res - 1);
+  const beside = (k: number) => {
+    const [x, z] = [k % res, Math.floor(k / res)];
+    return [
+      ...(x > 0 ? [k - 1] : []),
+      ...(x < res - 1 ? [k + 1] : []),
+      ...(z > 0 ? [k - res] : []),
+      ...(z < res - 1 ? [k + res] : []),
+    ];
+  };
+  const seen = new Uint8Array(heights.length);
+  for (let start = 0; start < heights.length; start++) {
+    if (seen[start] || heights[start] >= waterLevel) continue;
+    let ring = [start];
+    seen[start] = 1;
+    let nearest = Infinity;
+    for (let i = 0; i < ring.length; i++) {
+      const [x, z] = [ring[i] % res, Math.floor(ring[i] / res)].map((v) => v * cell - size / 2);
+      nearest = Math.min(nearest, Math.hypot(x, z));
+      for (const n of beside(ring[i]))
+        if (!seen[n] && heights[n] < waterLevel) {
+          seen[n] = 1;
+          ring.push(n);
+        }
+    }
+    if (ring.length * cell * cell > PUDDLE || nearest > reach) continue;
+    // The filling runs out over the next few cells around it.
+    const filled = new Set(ring);
+    for (let fill = 1.7; fill > 0; fill -= 0.3) {
+      for (const k of ring) heights[k] = Math.max(heights[k], waterLevel + fill);
+      ring = ring.flatMap(beside).filter((k) => {
+        if (filled.has(k) || heights[k] < waterLevel) return false;
+        filled.add(k);
+        return true;
+      });
+    }
+  }
 }
 
 /** Walks downhill from high ground, carving smooth channels until reaching water. */

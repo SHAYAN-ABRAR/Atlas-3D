@@ -1,10 +1,46 @@
 import { VEGETATION_STYLES } from '@/config/constants';
+import { SAND, TERRAIN, VEGETATION } from '@/lib/classify';
 import { SimplexNoise } from '@/lib/noise';
 import { mulberry32 } from '@/lib/rng';
 import { lerp } from '@/lib/utils';
-import type { GeneratedWorld, TreeInstance, WorldState } from '@/types/world';
+import type { Point } from '@/lib/polygon';
+import type { GeneratedWorld, RoadPolyline, TreeInstance, WorldState } from '@/types/world';
+import { along, scatter } from './near';
+import { groundsOf } from './regions';
 
 type Sampler = (x: number, z: number) => number;
+
+/** Trunks stand at least this far from the edge of a carriageway. */
+const VERGE = 0.7;
+
+/**
+ * Widths of mapped streets are often estimates, so a tree beside one can end up
+ * in its lane. Moves it over to the curb, or gives up where streets meet.
+ */
+function curbside(streets: RoadPolyline[]): (at: Point) => Point | null {
+  const spots = streets
+    .filter((street) => street.deck === undefined && !street.foot)
+    .flatMap((street) =>
+      along(street.pts, 2).map((spot) => ({ ...spot, clear: street.width / 2 + VERGE })),
+    );
+  const near = scatter(spots, Math.max(12, ...spots.map((spot) => spot.clear + 2)));
+  return ([x, z]) => {
+    for (let pass = 0; pass < 3; pass++) {
+      let moved = false;
+      for (const spot of near(x, z)) {
+        const ahead = (x - spot.x) * spot.dx + (z - spot.z) * spot.dz;
+        const off = (z - spot.z) * spot.dx - (x - spot.x) * spot.dz;
+        const push = spot.clear - Math.abs(off);
+        if (Math.abs(ahead) > 1.2 || push < 0.01) continue;
+        x -= spot.dz * push * (Math.sign(off) || 1);
+        z += spot.dx * push * (Math.sign(off) || 1);
+        moved = true;
+      }
+      if (!moved) return [x, z];
+    }
+    return null;
+  };
+}
 
 export function generateVegetation(
   world: WorldState,
@@ -12,6 +48,7 @@ export function generateVegetation(
   waterAt: Sampler,
   size: number,
   isOccupied: (x: number, z: number) => boolean,
+  streets: RoadPolyline[],
 ): TreeInstance[] {
   if (!world.vegetation.enabled || world.vegetation.density <= 0.01) return [];
 
@@ -25,19 +62,32 @@ export function generateVegetation(
   const half = size / 2 - 4;
   const analysis = world.map.enabled ? world.map.analysis : null;
   const maxTrees = 9000;
+  // A mixed planting on a real place is what grows there.
+  const mixed = world.vegetation.style === 'mixed';
+  const local = mixed && analysis?.geo ? groundsOf(analysis.geo) : null;
+  const kindAt = (x: number, z: number): TreeInstance['kind'] => {
+    if (rng() >= (local ? local.accent : styleDef.coniferBias)) return 1;
+    // Conifers carry branches down to the ground, so streets are lined with other trees.
+    const street = [7, -7].some((by) => isOccupied(x + by, z) || isOccupied(x, z + by));
+    return mixed && !local?.palms && street ? 1 : 0;
+  };
 
-  // Trees somebody mapped stand exactly where they are.
-  for (const [gx, gz] of analysis?.treePoints ?? []) {
-    const x = (gx / analysis!.width - 0.5) * size;
-    const z = (gz / analysis!.height - 0.5) * size;
+  // Trees somebody mapped stand where they are.
+  const mapped = analysis?.treePoints ?? [];
+  const placed = curbside(mapped.length ? streets : []);
+  for (const [gx, gz] of mapped) {
+    const at = placed([(gx / analysis!.width - 0.5) * size, (gz / analysis!.height - 0.5) * size]);
+    if (!at) continue;
+    const [x, z] = at;
     const y = sampler(x, z);
     if (y < waterAt(x, z) + 0.2) continue;
+    const onBeach = analysis!.cells[Math.floor(gz) * analysis!.width + Math.floor(gx)] === SAND;
     trees.push({
       x,
       z,
       y,
       scale: lerp(styleDef.scale[0], styleDef.scale[1], rng()),
-      kind: rng() < styleDef.coniferBias ? 0 : 1,
+      kind: onBeach && local?.palms ? 0 : kindAt(x, z),
       tint: rng(),
     });
   }
@@ -55,10 +105,10 @@ export function generateVegetation(
           mx >= 0 && mz >= 0 && mx < analysis.width && mz < analysis.height
             ? analysis.cells[mz * analysis.width + mx]
             : 0;
-        if (cls === 2) m += 0.8;
-        else if (cls === 3 || cls === 4 || cls === 1) continue;
-        // Open ground in a real town is mostly yards, not woodland.
-        else if (analysis.geo) m -= 0.3;
+        if (cls === VEGETATION) m += 0.8;
+        // Open ground on a map is mostly yards and fields, not woodland.
+        else if (cls === TERRAIN) m -= 0.3;
+        else continue;
       }
       if (m < threshold) continue;
 
@@ -73,7 +123,7 @@ export function generateVegetation(
         z: pz,
         y,
         scale: lerp(styleDef.scale[0], styleDef.scale[1], rng()),
-        kind: rng() < styleDef.coniferBias ? 0 : 1,
+        kind: kindAt(px, pz),
         tint: rng(),
       });
       if (trees.length >= maxTrees) return trees;

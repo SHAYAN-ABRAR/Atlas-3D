@@ -305,6 +305,15 @@ test('export respects hidden/helper ancestors and preserves multiple material gr
   assert.equal(bakeWorldGroup(root).children.length, 0);
 });
 
+test('exported surfaces name one texture for roughness and metalness, as glTF stores them', () => {
+  const texture = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+  const material = new THREE.MeshStandardMaterial({ roughnessMap: texture });
+  const root = new THREE.Group();
+  root.add(new THREE.Mesh(new THREE.BoxGeometry(), material));
+  assert.equal(bakeWorldGroup(root).children[0].material.metalnessMap, texture);
+  assert.equal(material.metalnessMap, null);
+});
+
 test('failed screenshot rejects instead of reporting a saved image', async () => {
   await assert.rejects(
     captureScreenshot({ toBlob: (callback) => callback(null) }, 'test.png'),

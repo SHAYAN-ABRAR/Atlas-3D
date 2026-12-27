@@ -8,6 +8,7 @@ import { DEFAULT_WORLD } from '@/config/constants';
 import { drawWorldToCanvas } from '@/lib/minimap-draw';
 import { clamp } from '@/lib/utils';
 import { generateWorld } from '@/lib/worldgen';
+import { Compile } from '@/three/compile';
 import { SCENE_TONE_MAPPING } from '@/three/shaders';
 import { WorldScene } from '@/three/world-scene';
 import type { LayerVisibility, Theme } from '@/stores/ui-store';
@@ -187,6 +188,7 @@ export default function Diorama({ theme, still }: { theme: Theme; still: boolean
   const wrap = useRef<HTMLDivElement>(null);
   const split = useRef(0.5);
   const [share, setShare] = useState(0.5);
+  const [compiled, setCompiled] = useState(false);
   const [ready, setReady] = useState(false);
   const [visible, setVisible] = useState(true);
   const sheet = useMemo(() => new THREE.Scene(), []);
@@ -238,7 +240,7 @@ export default function Diorama({ theme, still }: { theme: Theme; still: boolean
       <Canvas
         shadows
         dpr={[1, 1.5]}
-        frameloop={!visible ? 'never' : still ? 'demand' : 'always'}
+        frameloop={!visible || !compiled ? 'never' : still ? 'demand' : 'always'}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
         camera={{ fov: 32, near: 2, far: 9000 }}
         onCreated={({ gl }) => {
@@ -252,7 +254,8 @@ export default function Diorama({ theme, still }: { theme: Theme; still: boolean
         <WorldScene key={still ? theme : 'moving'} world={world} gen={gen} layers={LAYERS} />
         <Sheet gen={gen} world={world} theme={theme} into={sheet} />
         <SplitView split={split} sheet={sheet} still={still} onReady={() => setReady(true)} />
-        {still && <Redraw deps={[share, theme]} />}
+        {still && <Redraw deps={[share, theme, compiled]} />}
+        <Compile film={false} onReady={() => setCompiled(true)} />
       </Canvas>
       {ready && (
         <div

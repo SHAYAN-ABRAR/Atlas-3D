@@ -177,7 +177,7 @@ function stitchGaps(lines: CellPoint[][], maxGap: number): void {
 }
 
 /** Zhang–Suen morphological thinning down to a 1-cell-wide skeleton. */
-function thin(mask: Uint8Array, width: number, height: number): void {
+export function thin(mask: Uint8Array, width: number, height: number): void {
   const idx = (x: number, z: number) => z * width + x;
   let changed = true;
   while (changed) {

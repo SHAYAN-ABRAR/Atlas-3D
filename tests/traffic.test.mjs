@@ -149,6 +149,32 @@ test('cars turn smoothly: the front and rear axle never jump between frames', ()
   }
 });
 
+test('wheels turn by exactly the way driven, and bodies dive and lean a little, then settle', () => {
+  const lanes = buildLanes(gen, surface, false);
+  const traffic = new Traffic(lanes, 60);
+  const still = new Map();
+  let [stops, dived, leaned] = [0, 0, 0];
+  for (let frame = 0; frame < 5400; frame++) {
+    const before = traffic.cars.map(({ rolled, s, lane, v }) => ({ rolled, s, lane, v }));
+    traffic.step(1 / 30);
+    traffic.cars.forEach((car, i) => {
+      const was = before[i];
+      if (car.lane === was.lane && !car.leaving && car.s >= was.s)
+        assert.ok(Math.abs(car.rolled - was.rolled - (car.s - was.s)) < 1e-6, 'wheels slip');
+      if (was.v === 0 && car.v === 0) assert.equal(car.rolled, was.rolled, 'wheels turn at a stop');
+      dived = Math.max(dived, Math.abs(car.dive));
+      leaned = Math.max(leaned, Math.abs(car.lean));
+      still.set(car, car.v === 0 ? (still.get(car) ?? 0) + 1 : 0);
+      if (still.get(car) !== 90) return;
+      stops++;
+      assert.ok(Math.abs(car.dive) + Math.abs(car.lean) < 0.004, 'still rocking after three seconds');
+    });
+  }
+  assert.ok(stops > 5, `${stops} cars stopped for three seconds`);
+  assert.ok(dived > 0.008 && dived < 0.09, `dived ${dived.toFixed(3)} rad`);
+  assert.ok(leaned > 0.008 && leaned < 0.09, `leaned ${leaned.toFixed(3)} rad`);
+});
+
 test('people stay on the sidewalks and walk at human speed', () => {
   const people = new Pedestrians(surface, 80, { sidewalks: true, paved: true });
   assert.ok(people.walkers.length > 60);
@@ -172,4 +198,28 @@ test('people stay on the sidewalks and walk at human speed', () => {
       assert.equal(onPavement, false, 'nobody walks in the road');
     }
   }
+});
+
+test('feet never slide: one always stands, and it stays where it was put down', () => {
+  const people = new Pedestrians(surface, 60, { sidewalks: true, paved: true });
+  const p = point();
+  let steps = 0;
+  const stood = new Map();
+  for (let frame = 0; frame < 2400; frame++) {
+    people.step(1 / 60);
+    for (const w of people.walkers) {
+      people.poseAt(w, 1 / 60, p);
+      assert.ok(w.feet.some((foot) => foot.planted), 'nobody floats');
+      for (const foot of w.feet) {
+        const was = stood.get(foot);
+        assert.ok(Math.hypot(foot.x - p.x, foot.z - p.z) < 1.1, 'a leg is only so long');
+        assert.ok(foot.y > p.y - 0.25 && foot.y < p.y + 0.35);
+        if (foot.planted && was) assert.deepEqual([foot.x, foot.y, foot.z], was, 'a standing foot moved');
+        if (foot.planted && !was) steps++;
+        stood.set(foot, foot.planted ? [foot.x, foot.y, foot.z] : null);
+      }
+    }
+  }
+  // Forty seconds at one and a half to two steps a second.
+  assert.ok(steps / people.walkers.length > 45, `${steps / people.walkers.length} steps each`);
 });

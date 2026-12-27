@@ -1,4 +1,5 @@
 import type { GeneratedWorld, WorldState } from '@/types/world';
+import { streetEdge } from './worldgen/grading';
 
 type Tone = [number, number, number];
 
@@ -6,6 +7,7 @@ interface MapInk {
   land: Tone;
   green: Tone;
   high: Tone;
+  sand: Tone;
   water: Tone;
   road: string;
   casing: string;
@@ -18,6 +20,7 @@ const INK: Record<'light' | 'dark', MapInk> = {
     land: [233, 233, 226],
     green: [205, 217, 190],
     high: [214, 205, 188],
+    sand: [238, 226, 194],
     water: [167, 197, 212],
     road: '#ffffff',
     casing: '#c4c3bb',
@@ -27,6 +30,7 @@ const INK: Record<'light' | 'dark', MapInk> = {
     land: [44, 49, 54],
     green: [46, 58, 49],
     high: [62, 60, 56],
+    sand: [74, 69, 55],
     water: [30, 52, 66],
     road: '#747c84',
     casing: '#22262a',
@@ -63,6 +67,7 @@ export function drawWorldToCanvas(
   }
   const relief = Math.max(8, high - low);
   const cell = size / (res - 1);
+  const sampleAt = (v: number) => Math.min(res - 1, Math.max(0, Math.round((v + size / 2) / cell)));
   const img = ctx.createImageData(W, H);
   for (let py = 0; py < H; py++) {
     for (let px = 0; px < W; px++) {
@@ -79,8 +84,11 @@ export function drawWorldToCanvas(
         // Hillshade with the light in the north-west, as maps have it.
         const slope = (gen.heightAt(x + cell, z) - h + (gen.heightAt(x, z + cell) - h)) / cell;
         const shade = 1 + Math.max(-0.24, Math.min(0.16, slope * 0.34));
-        for (let c = 0; c < 3; c++)
-          tone[c] = (ink.land[c] + (ink.high[c] - ink.land[c]) * t) * shade;
+        const sandy = gen.sand?.[sampleAt(z) * res + sampleAt(x)] ?? 0;
+        for (let c = 0; c < 3; c++) {
+          const land = ink.land[c] + (ink.high[c] - ink.land[c]) * t;
+          tone[c] = (land + (ink.sand[c] - land) * sandy) * shade;
+        }
       }
       const i = (py * W + px) * 4;
       img.data[i] = tone[0];
@@ -99,8 +107,19 @@ export function drawWorldToCanvas(
     ctx.fill();
   }
 
-  // Streets: a casing first, then the road on top of it.
   ctx.lineCap = ctx.lineJoin = 'round';
+  // Sidewalks hide the ground that is cut away below them, so the map does, too.
+  if (world.roads.sidewalks) {
+    ctx.strokeStyle = `rgb(${ink.land.join(',')})`;
+    for (const road of gen.roadPolylines) {
+      if (road.foot) continue;
+      ctx.lineWidth = streetEdge(road) * 2 * scale;
+      ctx.beginPath();
+      for (const [x, z] of road.pts) ctx.lineTo(toPx(x), toPy(z));
+      ctx.stroke();
+    }
+  }
+  // Streets: a casing first, then the road on top of it.
   for (const [color, extra] of [
     [ink.casing, 1.4],
     [ink.road, 0],

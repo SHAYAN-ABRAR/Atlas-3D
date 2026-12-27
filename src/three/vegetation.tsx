@@ -5,10 +5,11 @@ import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { QUALITY_LEVELS, VEGETATION_STYLES } from '@/config/constants';
 import { selectDetailInstances } from '@/lib/render-quality';
+import { groundsOf } from '@/lib/worldgen/regions';
 import { surroundingTrees } from '@/lib/worldgen/vegetation';
 import { useUIStore } from '@/stores/ui-store';
 import type { GeneratedWorld, TreeInstance, VegetationStyle, WorldState } from '@/types/world';
-import { growSpecies, leafMaterial, swaying, type TreeModel } from './foliage';
+import { barkMaterial, growSpecies, leafMaterial, swaying, type TreeModel } from './foliage';
 import {
   createBark,
   createLeaves,
@@ -30,9 +31,9 @@ interface Stand {
 }
 
 /** Models, bark and leaves for a planting style, shared by every tree in the scene. */
-function useTreeAssets(style: VegetationStyle) {
+function useTreeAssets(style: VegetationStyle, warm: boolean) {
   const assets = useMemo(() => {
-    const species = growSpecies(style);
+    const species = growSpecies(style, warm);
     const models = species.flat();
     const barks = new Map<BarkKind, PbrTextures>();
     const sprays = new Map<LeafKind, THREE.DataTexture>();
@@ -55,15 +56,7 @@ function useTreeAssets(style: VegetationStyle) {
       }
       const bark = barks.get(m.bark)!;
       materials.set(m, {
-        wood: swaying(
-          new THREE.MeshStandardMaterial({
-            color: m.barkColor,
-            map: bark.map,
-            normalMap: bark.normal,
-            aoMap: bark.orm,
-            roughness: 0.95,
-          }),
-        ),
+        wood: barkMaterial(m.barkColor, bark),
         leaves: leafMaterial(sprays.get(m.leaf)!),
       });
     }
@@ -82,7 +75,7 @@ function useTreeAssets(style: VegetationStyle) {
         shadows.leaves.forEach((m) => m.dispose());
       },
     };
-  }, [style]);
+  }, [style, warm]);
   useEffect(() => () => assets.dispose(), [assets]);
   return assets;
 }
@@ -222,7 +215,7 @@ export function Vegetation({ gen, world }: { gen: GeneratedWorld; world: WorldSt
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [gen, fraction, style, enabled, density, world.seed],
   );
-  const assets = useTreeAssets(style);
+  const assets = useTreeAssets(style, !!gen.geo && groundsOf(gen.geo).palms);
   const stands = useStands(trees, assets, style);
   const woods = useStands(scenery, assets, style);
   return (

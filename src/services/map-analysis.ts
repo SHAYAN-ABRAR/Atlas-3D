@@ -1,5 +1,5 @@
 import { MAP_ANALYSIS_RES } from '@/config/constants';
-import { classifyPixels } from '@/lib/classify';
+import { PICTURE, readMap, type MapReading } from '@/lib/map-reading';
 import type { MapAnalysis } from '@/types/world';
 import type { BuiltPlace } from './real-place';
 
@@ -22,30 +22,25 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function classifyInWorker(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  factor: number,
-): Promise<number[]> {
+function readInWorker(data: Uint8ClampedArray): Promise<MapReading> {
   return new Promise((resolve, reject) => {
     try {
       const worker = new Worker(new URL('../workers/map-analysis.worker.ts', import.meta.url));
       const timeout = setTimeout(() => {
         worker.terminate();
         reject(new Error('worker timeout'));
-      }, 4000);
-      worker.onmessage = (e: MessageEvent<{ cells: number[] }>) => {
+      }, 30000);
+      worker.onmessage = (e: MessageEvent<MapReading>) => {
         clearTimeout(timeout);
         worker.terminate();
-        resolve(e.data.cells);
+        resolve(e.data);
       };
       worker.onerror = () => {
         clearTimeout(timeout);
         worker.terminate();
         reject(new Error('worker failed'));
       };
-      worker.postMessage({ data, width, height, factor });
+      worker.postMessage({ data });
     } catch (err) {
       reject(err);
     }
@@ -85,39 +80,32 @@ export async function analyzeMapImage(
 /** Pure on-device pixel classification (the offline path). */
 export async function classifyMapImage(dataUrl: string, sourceName: string): Promise<MapAnalysis> {
   const img = await loadImage(dataUrl);
-  const res = MAP_ANALYSIS_RES;
-  // Classify from oversampled pixels so per-cell texture can tell smooth
-  // water apart from photographed rooftops.
-  const OVERSAMPLE = 4;
-  const px = res * OVERSAMPLE;
   const canvas = document.createElement('canvas');
-  canvas.width = px;
-  canvas.height = px;
+  canvas.width = PICTURE;
+  canvas.height = PICTURE;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D unavailable');
+  // Large scans shrink a lot; without this their thin lines break up.
+  ctx.imageSmoothingQuality = 'high';
 
   // Cover-fit so aspect ratio doesn't skew classification.
-  const scale = Math.max(px / img.width, px / img.height);
+  const scale = Math.max(PICTURE / img.width, PICTURE / img.height);
   const dw = img.width * scale;
   const dh = img.height * scale;
-  ctx.drawImage(img, (px - dw) / 2, (px - dh) / 2, dw, dh);
-  const { data } = ctx.getImageData(0, 0, px, px);
+  ctx.drawImage(img, (PICTURE - dw) / 2, (PICTURE - dh) / 2, dw, dh);
+  const { data } = ctx.getImageData(0, 0, PICTURE, PICTURE);
 
-  let cells: number[];
-  try {
-    cells = await classifyInWorker(data, px, px, OVERSAMPLE);
-  } catch {
-    cells = classifyPixels(data, px, px, OVERSAMPLE); // main-thread fallback
-  }
+  // Without a worker the page waits a moment instead.
+  const reading = await readInWorker(data).catch(() => readMap(data));
 
   const counts = [0, 0, 0, 0, 0];
-  for (const c of cells) counts[c]++;
-  const total = cells.length;
+  for (const c of reading.cells) counts[c]++;
+  const total = reading.cells.length;
 
   return {
-    width: res,
-    height: res,
-    cells,
+    width: MAP_ANALYSIS_RES,
+    height: MAP_ANALYSIS_RES,
+    ...reading,
     sourceName,
     source: 'classifier',
     coverage: {

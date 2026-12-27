@@ -1,6 +1,5 @@
 'use client';
 
-import { useFrame } from '@react-three/fiber';
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { UNPAVED_STYLES } from '@/lib/worldgen/city';
@@ -8,7 +7,7 @@ import { drivesOnLeft } from '@/lib/geo';
 import type { BuildingStyle, GeneratedWorld, WorldState } from '@/types/world';
 import { MeshBuilder, rgb } from './mesh-builder';
 import { buildRoadMeshes, type Lamp } from './road-geometry';
-import { detailMaterial, pavementShader, scene } from './shaders';
+import { detailMaterial, pavementShader, share, streetShader } from './shaders';
 import { createSurface, disposeTextures } from './textures';
 
 /** Asphalt tone per style; unpaved streets take the color of their soil. */
@@ -33,37 +32,43 @@ export function Roads({ gen, world }: { gen: GeneratedWorld; world: WorldState }
   );
   const ground = useMemo(() => createSurface(paved ? 'asphalt' : 'dirt'), [paved]);
   const pavers = useMemo(() => createSurface('sidewalk'), []);
+  const blocks = useMemo(() => createSurface('masonry'), []);
   const structure = useMemo(() => detailMaterial(), []);
   const wet = world.lighting.preset === 'rain' || world.effects.particles === 'rain';
 
   useEffect(
     () => () => {
-      [meshes.pavement, meshes.walks, meshes.paint, meshes.structure].forEach((g) => g?.dispose());
+      const { pavement, walks, masonry, paint, structure } = meshes;
+      [pavement, walks, masonry, paint, structure].forEach((g) => g?.dispose());
     },
     [meshes],
   );
   useEffect(() => () => disposeTextures(ground), [ground]);
   useEffect(() => () => disposeTextures(pavers), [pavers]);
+  useEffect(() => () => disposeTextures(blocks), [blocks]);
   useEffect(() => () => structure.dispose(), [structure]);
 
-  if (!meshes.pavement) return null;
+  if (!meshes.pavement && !meshes.walks) return null;
 
   return (
     <group name="roads">
-      <mesh name="pavement" geometry={meshes.pavement} receiveShadow>
-        <meshStandardMaterial
-          key={paved ? 'asphalt' : 'dirt'}
-          color={PAVEMENT[world.city.style]}
-          map={ground.map}
-          normalMap={ground.normal}
-          normalScale={RELIEF}
-          roughnessMap={ground.orm}
-          roughness={wet ? (paved ? 0.42 : 0.8) : 1}
-          metalness={0.02}
-          onBeforeCompile={pavementShader}
-          customProgramCacheKey={() => 'atlas-pavement'}
-        />
-      </mesh>
+      {meshes.pavement && (
+        <mesh name="pavement" geometry={meshes.pavement} receiveShadow>
+          <meshStandardMaterial
+            key={paved ? 'asphalt' : 'dirt'}
+            color={PAVEMENT[world.city.style]}
+            map={ground.map}
+            normalMap={ground.normal}
+            normalScale={RELIEF}
+            aoMap={ground.orm}
+            roughnessMap={ground.orm}
+            roughness={wet ? (paved ? 0.42 : 0.8) : 1}
+            metalness={0.02}
+            onBeforeCompile={pavementShader}
+            customProgramCacheKey={() => 'atlas-pavement'}
+          />
+        </mesh>
+      )}
       {meshes.walks && (
         <mesh name="sidewalks" geometry={meshes.walks} receiveShadow>
           <meshStandardMaterial
@@ -74,6 +79,23 @@ export function Roads({ gen, world }: { gen: GeneratedWorld; world: WorldState }
             roughnessMap={pavers.orm}
             roughness={wet ? 0.55 : 1}
             metalness={0}
+            onBeforeCompile={streetShader}
+            customProgramCacheKey={() => 'atlas-street'}
+          />
+        </mesh>
+      )}
+      {meshes.masonry && (
+        <mesh name="walls" geometry={meshes.masonry} castShadow receiveShadow>
+          <meshStandardMaterial
+            vertexColors
+            map={blocks.map}
+            normalMap={blocks.normal}
+            aoMap={blocks.orm}
+            roughnessMap={blocks.orm}
+            roughness={wet ? 0.7 : 1}
+            metalness={0}
+            onBeforeCompile={streetShader}
+            customProgramCacheKey={() => 'atlas-street'}
           />
         </mesh>
       )}
@@ -88,6 +110,8 @@ export function Roads({ gen, world }: { gen: GeneratedWorld; world: WorldState }
             polygonOffset
             polygonOffsetFactor={-2}
             polygonOffsetUnits={-6}
+            onBeforeCompile={streetShader}
+            customProgramCacheKey={() => 'atlas-street'}
           />
         </mesh>
       )}
@@ -100,7 +124,7 @@ export function Roads({ gen, world }: { gen: GeneratedWorld; world: WorldState }
           receiveShadow
         />
       )}
-      {meshes.lamps.length > 0 && <StreetLamps lamps={meshes.lamps} gen={gen} />}
+      {meshes.lamps.length > 0 && <StreetLamps lamps={meshes.lamps} size={gen.size} />}
     </group>
   );
 }
@@ -138,62 +162,63 @@ export function createLightPool(): THREE.DataTexture {
   return texture;
 }
 
-const POOL_RADIUS = 11;
+/** Lamp heads hang this high, and this far out from their post. */
+const LAMP_HEIGHT = 7;
+const LAMP_ARM = 1.75;
+/** Beyond this the light of a single lamp no longer counts. */
+const LAMP_REACH = 26;
 
-function StreetLamps({ lamps, gen }: { lamps: Lamp[]; gen: GeneratedWorld }) {
+/**
+ * Every street lamp of the district as one picture from above: how much light
+ * reaches the ground in red (as a square root, which keeps the dim ends
+ * smooth), and the lamp heads in green, for wet streets to mirror.
+ */
+function createLampMap(lamps: Lamp[], size: number): THREE.DataTexture {
+  const px = size > 700 ? 2048 : 1024;
+  const k = px / size;
+  const light = new Float32Array(px * px);
+  const heads = new Float32Array(px * px);
+  const spread = Math.ceil(LAMP_REACH * k);
+  const edge = (1 + (LAMP_REACH / LAMP_HEIGHT) ** 2) ** -1.5;
+  // Every lamp shines the same, so one quarter of its light is worked out once.
+  const n = spread + 1;
+  const [pool, head] = [new Float32Array(n * n), new Float32Array(n * n)];
+  for (let i = 0; i < n * n; i++) {
+    const d2 = ((i % n) ** 2 + Math.floor(i / n) ** 2) / (k * k);
+    pool[i] = Math.max(0, (1 + d2 / LAMP_HEIGHT ** 2) ** -1.5 - edge);
+    head[i] = Math.exp(-d2 * 2.2);
+  }
+  for (const lamp of lamps) {
+    const cx = Math.round((lamp.x + Math.sin(lamp.rotation) * LAMP_ARM + size / 2) * k - 0.5);
+    const cz = Math.round((lamp.z + Math.cos(lamp.rotation) * LAMP_ARM + size / 2) * k - 0.5);
+    for (let y = Math.max(0, cz - spread); y <= Math.min(px - 1, cz + spread); y++)
+      for (let x = Math.max(0, cx - spread); x <= Math.min(px - 1, cx + spread); x++) {
+        const i = Math.abs(y - cz) * n + Math.abs(x - cx);
+        light[y * px + x] += pool[i];
+        heads[y * px + x] += head[i];
+      }
+  }
+  const data = new Uint8Array(px * px * 2);
+  for (let i = 0; i < light.length; i++) {
+    data[i * 2] = Math.round(255 * Math.sqrt(Math.min(1, light[i] / 2)));
+    data[i * 2 + 1] = Math.round(255 * Math.min(1, heads[i]));
+  }
+  const texture = new THREE.DataTexture(data, px, px, THREE.RGFormat);
+  texture.generateMipmaps = true;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.unpackAlignment = 1;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function StreetLamps({ lamps, size }: { lamps: Lamp[]; size: number }) {
   const posts = useRef<THREE.InstancedMesh>(null);
   const geometry = useMemo(lampGeometry, []);
   const material = useMemo(() => detailMaterial(), []);
-  const falloff = useMemo(createLightPool, []);
-
-  // Light pools follow the ground, so they need no real light sources.
-  const pools = useMemo(() => {
-    const position: number[] = [];
-    const uv: number[] = [];
-    const index: number[] = [];
-    const n = 5;
-    for (const lamp of lamps) {
-      const cx = lamp.x + Math.sin(lamp.rotation) * 1.8;
-      const cz = lamp.z + Math.cos(lamp.rotation) * 1.8;
-      const first = position.length / 3;
-      for (let j = 0; j <= n; j++)
-        for (let i = 0; i <= n; i++) {
-          const x = cx + (i / n - 0.5) * 2 * POOL_RADIUS;
-          const z = cz + (j / n - 0.5) * 2 * POOL_RADIUS;
-          // The ground is cut a little below streets, and light has to clear the sidewalk too.
-          position.push(x, Math.max(gen.heightAt(x, z) + 0.45, lamp.y - 1.5), z);
-          uv.push(i / n, j / n);
-        }
-      for (let j = 0; j < n; j++)
-        for (let i = 0; i < n; i++) {
-          const a = first + j * (n + 1) + i;
-          index.push(a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2);
-        }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
-    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-    g.setIndex(index);
-    return g;
-  }, [lamps, gen]);
-
-  const poolMaterial = useMemo(
-    () =>
-      new THREE.MeshBasicMaterial({
-        map: falloff,
-        color: '#e0a566',
-        transparent: true,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -4,
-        polygonOffsetUnits: -8,
-        fog: false,
-        opacity: 0,
-      }),
-    [falloff],
-  );
+  const map = useMemo(() => createLampMap(lamps, size), [lamps, size]);
+  useLayoutEffect(() => share('lamps', map, size), [map, size]);
+  useEffect(() => () => map.dispose(), [map]);
 
   useLayoutEffect(() => {
     const matrix = new THREE.Matrix4();
@@ -206,33 +231,21 @@ function StreetLamps({ lamps, gen }: { lamps: Lamp[]; gen: GeneratedWorld }) {
     posts.current.computeBoundingSphere();
   }, [lamps]);
 
-  useEffect(() => () => pools.dispose(), [pools]);
   useEffect(
     () => () => {
       geometry.dispose();
       material.dispose();
-      falloff.dispose();
-      poolMaterial.dispose();
     },
-    [geometry, material, falloff, poolMaterial],
+    [geometry, material],
   );
 
-  useFrame(() => {
-    // Lamps switch on at dusk.
-    poolMaterial.opacity = Math.max(0, Math.min(1, (scene.glow.value - 0.4) / 0.9)) * 0.5;
-    poolMaterial.visible = poolMaterial.opacity > 0.01;
-  });
-
   return (
-    <>
-      <instancedMesh
-        key={lamps.length}
-        ref={posts}
-        name="street-lamps"
-        args={[geometry, material, lamps.length]}
-        castShadow
-      />
-      <mesh geometry={pools} material={poolMaterial} userData={{ helper: true }} />
-    </>
+    <instancedMesh
+      key={lamps.length}
+      ref={posts}
+      name="street-lamps"
+      args={[geometry, material, lamps.length]}
+      castShadow
+    />
   );
 }

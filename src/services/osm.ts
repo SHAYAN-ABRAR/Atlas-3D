@@ -4,9 +4,12 @@
  * that world generation reads. Grid coordinates run 0..res with north at the top.
  */
 
+import { BUILDING, ROAD, SAND, TERRAIN, VEGETATION, WATER } from '@/lib/classify';
 import { metersPerDegree, type Bbox } from '@/lib/geo';
+import { insideRings, ringArea } from '@/lib/polygon';
 import { clamp } from '@/lib/utils';
-import type { Footprint, RoadPath } from '@/types/world';
+import { LEVEL_METERS } from '@/lib/worldgen/regions';
+import type { BuildingUse, Footprint, RoadPath, RoofShape, WallMaterial } from '@/types/world';
 
 /** Public Overpass instances, tried in order: any one can be overloaded. */
 const OVERPASS_ENDPOINTS = process.env.NEXT_PUBLIC_OVERPASS_URL
@@ -21,12 +24,6 @@ const OVERPASS_ENDPOINTS = process.env.NEXT_PUBLIC_OVERPASS_URL
 const MIRROR_TIMEOUT_MS = 25000;
 const MAX_BUILDINGS = 6000;
 const MAX_TREES = 4000;
-
-export const TERRAIN = 0;
-export const WATER = 1;
-export const VEGETATION = 2;
-export const ROAD = 3;
-export const BUILDING = 4;
 
 type Tags = Record<string, string>;
 type GeoPath = { lat: number; lon: number }[];
@@ -50,15 +47,15 @@ export function buildOverpassQuery(bbox: Bbox): string {
   // trees follow with a cap, so a dense city can never crowd out its roads.
   return `[out:json][timeout:40];
 (
-  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|service|pedestrian|footway|path|cycleway|track|busway)(_link)?$"](${bb});
-  way["natural"~"^(water|wood|scrub|coastline)$"](${bb});
+  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|service|pedestrian|footway|path|steps|cycleway|track|busway)(_link)?$"](${bb});
+  way["natural"~"^(water|wood|scrub|coastline|beach|sand|dune|shingle)$"](${bb});
   way["water"](${bb});
   way["waterway"~"^(river|riverbank|canal|stream|dock)$"](${bb});
-  way["landuse"~"^(forest|grass|meadow|recreation_ground|village_green|cemetery|reservoir|basin|orchard)$"](${bb});
+  way["landuse"~"^(forest|grass|meadow|recreation_ground|village_green|cemetery|reservoir|basin|orchard|industrial|commercial|retail)$"](${bb});
   way["leisure"~"^(park|garden|pitch|golf_course|nature_reserve)$"](${bb});
-  relation["natural"~"^(water|wood)$"](${bb});
+  relation["natural"~"^(water|wood|beach|sand)$"](${bb});
   relation["waterway"="riverbank"](${bb});
-  relation["landuse"~"^(forest|grass|meadow|reservoir|basin)$"](${bb});
+  relation["landuse"~"^(forest|grass|meadow|reservoir|basin|industrial|commercial|retail)$"](${bb});
   relation["leisure"~"^(park|garden)$"](${bb});
 );
 out geom;
@@ -209,14 +206,16 @@ function fillRings(cells: number[], res: number, rings: Ring[], cls: number): vo
   }
 }
 
-/** Paints a polyline with the given radius (0 = single cell). */
+/** Paints a polyline with the given radius (0 = single cell). Streets go over water without damming it. */
 function strokeLine(cells: number[], res: number, line: Ring, cls: number, radius: number): void {
   const paint = (x: number, z: number) => {
     for (let dz = -radius; dz <= radius; dz++)
       for (let dx = -radius; dx <= radius; dx++) {
         const cx = Math.floor(x) + dx;
         const cz = Math.floor(z) + dz;
-        if (cx >= 0 && cz >= 0 && cx < res && cz < res) cells[cz * res + cx] = cls;
+        const i = cz * res + cx;
+        if (cx >= 0 && cz >= 0 && cx < res && cz < res && !(cls === ROAD && cells[i] === WATER))
+          cells[i] = cls;
       }
   };
   for (const piece of clipPath(line, res)) {
@@ -283,13 +282,14 @@ export function clipPath(pts: Ring, res: number): Ring[] {
 }
 
 /**
- * The sea has no outline of its own: a coastline has land on its left and
- * water on its right. Flooding from both sides decides every cell.
+ * Which cells the sea covers. It has no outline of its own: a coastline has land
+ * on its left and water on its right. Flooding from both sides decides every cell.
  */
-function fillSea(cells: number[], res: number, coast: Ring[]): void {
+export function seaOf(elements: OsmElement[], bbox: Bbox, res: number): boolean[] {
   const shore = new Array<number>(res * res).fill(0);
-  const pieces = coast.flatMap((line) => clipPath(line, res));
-  if (pieces.length === 0) return;
+  const pieces = elements
+    .filter((el) => el.tags?.natural === 'coastline' && el.geometry)
+    .flatMap((el) => clipPath(toGrid(el.geometry!, bbox, res), res));
   for (const piece of pieces) strokeLine(shore, res, piece, 1, 0);
   const side = new Int8Array(res * res); // 1 sea, -1 land
   const queue: number[] = [];
@@ -335,7 +335,7 @@ function fillSea(cells: number[], res: number, coast: Ring[]): void {
       queue.push(n);
     }
   }
-  for (let i = 0; i < side.length; i++) if (side[i] === 1) cells[i] = WATER;
+  return Array.from(side, (s) => s === 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -358,9 +358,10 @@ const ROAD_METERS: Record<string, number> = {
   pedestrian: 4.5,
   footway: 2,
   path: 1.8,
+  steps: 2.4,
   cycleway: 2.2,
 };
-const FOOT_ONLY = /^(pedestrian|footway|path|cycleway)$/;
+const FOOT_ONLY = /^(pedestrian|footway|path|steps|cycleway)$/;
 
 /** Width multiplier per OSM road class. */
 function roadWidthClass(highway: string): number {
@@ -426,28 +427,158 @@ export function extractRoadPaths(elements: OsmElement[], bbox: Bbox, res: number
 /* Buildings                                                           */
 /* ------------------------------------------------------------------ */
 
-const LEVEL_METERS = 3.1;
 const round = (v: number) => Math.round(v * 1000) / 1000;
 
-const ringArea = (ring: Ring) => {
-  let sum = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const [ax, az] = ring[i];
-    const [bx, bz] = ring[(i + 1) % ring.length];
-    sum += ax * bz - bx * az;
-  }
-  return sum / 2;
+const USES: [BuildingUse, RegExp][] = [
+  [
+    'house',
+    /^(house|detached|semidetached_house|semi|terrace|bungalow|cabin|farm|villa|static_caravan|annexe|allotment_house)$/,
+  ],
+  ['flats', /^(apartments|dormitory|block|flats|tenement|barracks)$/],
+  ['office', /^(office|commercial|bank|hotel)$/],
+  ['shop', /^(retail|supermarket|shop|mall|store|kiosk|market|restaurant|pub)$/],
+  [
+    'industry',
+    /^(industrial|warehouse|factory|manufacture|hangar|depot|works|silo|storage_tank|barn|farm_auxiliary|stable|cowshed|sty|train_shed)$/,
+  ],
+  [
+    'worship',
+    /^(church|cathedral|chapel|mosque|temple|synagogue|shrine|monastery|religious|place_of_worship)$/,
+  ],
+  [
+    'civic',
+    /^(school|university|college|hospital|clinic|public|civic|government|museum|library|townhall|courthouse|kindergarten|theatre|train_station|transportation|sports_hall|sports_centre|stadium|castle|palace|fire_station|police)$/,
+  ],
+  ['shed', /^(garage|garages|shed|service|greenhouse|hut|outbuilding|boathouse|toilets|ruins)$/],
+];
+/** What a building is for: from its own tag, or from what is in it. */
+function purposeOf(tags: Tags): BuildingUse | undefined {
+  for (const value of [tags.building, tags['building:part'], tags.amenity, tags.tourism])
+    if (value) for (const [use, match] of USES) if (match.test(value)) return use;
+  if (tags.shop) return 'shop';
+  if (tags.office) return 'office';
+  return tags.industrial || tags.craft || tags.man_made === 'works' ? 'industry' : undefined;
+}
+/** Zones that say what the plain buildings in them are for. */
+const ZONES: Record<string, BuildingUse> = {
+  industrial: 'industry',
+  commercial: 'office',
+  retail: 'shop',
 };
 
-const inside = (x: number, z: number, ring: Ring) => {
-  let hit = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [ax, az] = ring[i];
-    const [bx, bz] = ring[j];
-    if (az > z !== bz > z && x < ((bx - ax) * (z - az)) / (bz - az) + ax) hit = !hit;
-  }
-  return hit;
+const WALLS: [WallMaterial, RegExp][] = [
+  ['timber', /timber_framing|half.?timber/],
+  ['brick', /brick|clinker/],
+  ['glass', /glass|mirror/],
+  ['stone', /stone|granite|marble|slate|masonry/],
+  ['metal', /metal|steel|tin|copper|alumin|corrugated/],
+  ['wood', /wood|timber|bamboo|log/],
+  ['concrete', /concrete/],
+  ['plaster', /plaster|render|stucco|cement|mud|adobe|clay|tiles|vinyl/],
+];
+const ROOFS: Record<string, RoofShape> = {
+  flat: 'flat',
+  skillion: 'flat',
+  gabled: 'gabled',
+  gambrel: 'gabled',
+  saltbox: 'gabled',
+  round: 'gabled',
+  hipped: 'hipped',
+  'half-hipped': 'hipped',
+  side_hipped: 'hipped',
+  mansard: 'mansard',
+  pyramidal: 'pyramidal',
+  cone: 'pyramidal',
+  conical: 'pyramidal',
+  dome: 'dome',
+  onion: 'onion',
+  sawtooth: 'sawtooth',
 };
+const ROOF_MATERIALS: [string, RegExp][] = [
+  ['#9c5a40', /tile|clay|terracotta/],
+  ['#4b5058', /slate|stone/],
+  ['#6f9a86', /copper/],
+  ['#8d9599', /metal|zinc|tin|steel|alumin|corrugated/],
+  ['#8a7650', /thatch|reed|straw/],
+  ['#7d8f5e', /grass|green/],
+  ['#5a5753', /asphalt|bitumen|tar|shingle/],
+];
+/** Mapped color names, as such paint looks on a real wall. */
+const PAINTS: Record<string, string> = {
+  white: '#ebe8e0',
+  ivory: '#e8e2cf',
+  cream: '#e8dcbe',
+  beige: '#d9ccb0',
+  tan: '#c8ab82',
+  yellow: '#dcbc74',
+  gold: '#c79f4c',
+  orange: '#c9804f',
+  pink: '#d8a99b',
+  red: '#9e4c3c',
+  maroon: '#74382f',
+  brown: '#7d5a44',
+  sandybrown: '#c79b6d',
+  green: '#7f9275',
+  blue: '#7c95ab',
+  purple: '#83708f',
+  grey: '#9a9995',
+  lightgrey: '#c1c0bb',
+  darkgrey: '#6d6d6b',
+  silver: '#b4b8ba',
+  black: '#35373b',
+};
+
+/** The darkest a roof gets under the open sky. */
+const DARKEST_ROOF = 74;
+
+/** A color tag as #rrggbb, never as loud as a screen can make it. */
+export function paintOf(value?: string, darkest = 34): string | undefined {
+  const name = value
+    ?.trim()
+    .toLowerCase()
+    .replace('gray', 'grey')
+    .replace(/[\s_-]/g, '');
+  if (!name) return undefined;
+  const known = PAINTS[name];
+  const hex = (known ?? name).match(/^#?([0-9a-f]{3}|[0-9a-f]{6})$/)?.[1];
+  if (!hex) return undefined;
+  const wide = hex.length === 3 ? hex.replace(/./g, '$&$&') : hex;
+  const rgb = [0, 2, 4].map((i) => parseInt(wide.slice(i, i + 2), 16));
+  const grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
+  return `#${rgb
+    .map((v) =>
+      Math.round(clamp(grey + (v - grey) * (known ? 1 : 0.72), darkest, 238))
+        .toString(16)
+        .padStart(2, '0'),
+    )
+    .join('')}`;
+}
+
+const found = <T>(list: [T, RegExp][], value?: string) =>
+  value ? list.find(([, match]) => match.test(value.toLowerCase()))?.[0] : undefined;
+
+/** Leaves out what the map does not say. */
+const stated = (facts: Partial<Footprint>): Partial<Footprint> =>
+  Object.fromEntries(Object.entries(facts).filter(([, v]) => v !== undefined));
+
+/** What the map says about a building's looks. */
+function looksOf(tags: Tags): Partial<Footprint> {
+  const levels = parseFloat(tags['building:levels'] ?? '');
+  const roofLevels = parseFloat(tags['roof:levels'] ?? '');
+  const year = parseInt(tags.start_date?.match(/\d{4}/)?.[0] ?? '', 10);
+  return stated({
+    use: purposeOf(tags),
+    levels: levels > 0 ? Math.min(levels, 200) : undefined,
+    wall: found(WALLS, tags['building:material'] ?? tags['building:facade:material']),
+    color: paintOf(tags['building:colour'] ?? tags['building:color']),
+    roof: ROOFS[tags['roof:shape'] ?? ''],
+    roofColor:
+      paintOf(tags['roof:colour'] ?? tags['roof:color'], DARKEST_ROOF) ??
+      found(ROOF_MATERIALS, tags['roof:material']),
+    rise: meters(tags['roof:height']) ?? (roofLevels > 0 ? roofLevels * 2.7 : undefined),
+    year: Number.isFinite(year) ? year : undefined,
+  });
+}
 
 const centroid = (ring: Ring): [number, number] => [
   ring.reduce((s, p) => s + p[0], 0) / ring.length,
@@ -480,6 +611,9 @@ export function extractFootprints(elements: OsmElement[], bbox: Bbox, res: numbe
     part: boolean;
   }
   const shapes: Shape[] = [];
+  const zones = elements
+    .filter((el) => (el.tags?.landuse ?? '') in ZONES)
+    .map((el) => ({ use: ZONES[el.tags!.landuse], rings: outlines(el, bbox, res) }));
   for (const el of elements) {
     const tags = el.tags ?? {};
     const part = !!tags['building:part'] && tags['building:part'] !== 'no';
@@ -489,9 +623,7 @@ export function extractFootprints(elements: OsmElement[], bbox: Bbox, res: numbe
     const minLevel = parseFloat(tags['building:min_level'] ?? '');
     const h = meters(tags.height) ?? (levels > 0 ? levels * LEVEL_METERS : undefined);
     const base = meters(tags.min_height) ?? (minLevel > 0 ? minLevel * LEVEL_METERS : undefined);
-    const pitched = /^(gabled|hipped|half-hipped|pyramidal|gambrel|mansard|saltbox)$/.test(
-      tags['roof:shape'] ?? '',
-    );
+    const looks = looksOf(tags);
     for (const raw of outer) {
       const ring = cleanRing(raw, tolerance);
       if (ring.length < 3) continue;
@@ -499,8 +631,11 @@ export function extractFootprints(elements: OsmElement[], bbox: Bbox, res: numbe
       if (cx < 0 || cz < 0 || cx > res || cz > res) continue;
       const area = Math.abs(ringArea(ring));
       if (area * cellMeters * cellMeters < 6) continue; // sheds and mapping slips
+      const zone =
+        looks.use ??
+        zones.find(({ rings }) => insideRings(cx, cz, [...rings.outer, ...rings.inner]))?.use;
       const holes = inner
-        .filter((hole) => inside(hole[0][0], hole[0][1], ring))
+        .filter((hole) => insideRings(hole[0][0], hole[0][1], [ring]))
         .map((hole) => cleanRing(hole, tolerance))
         .filter((hole) => hole.length >= 3);
       shapes.push({
@@ -512,26 +647,56 @@ export function extractFootprints(elements: OsmElement[], bbox: Bbox, res: numbe
           ...(holes.length ? { holes: holes.map((hole) => hole.flat().map(round)) } : {}),
           ...(h !== undefined ? { h: Math.round(clamp(h, 2.4, 830) * 10) / 10 } : {}),
           ...(base ? { base: Math.round(base * 10) / 10 } : {}),
-          ...(tags['roof:shape']
-            ? { roof: pitched ? ('pyramid' as const) : ('flat' as const) }
-            : {}),
+          ...looks,
+          ...(zone ? { use: zone } : {}),
         },
       });
     }
   }
 
-  // Detailed landmarks are mapped as parts. Where parts cover an outline,
-  // they replace it; drawing both would bury the detail in a box.
+  // Detailed landmarks are mapped as parts. What the map says about the whole
+  // building holds for them too, unless they say otherwise themselves.
   const parts = shapes.filter((s) => s.part);
+  for (const part of parts) {
+    const [x, z] = centroid(part.ring);
+    let host: Shape | null = null;
+    for (const s of shapes)
+      if (!s.part && (!host || s.area < host.area) && insideRings(x, z, [s.ring])) host = s;
+    if (!host) continue;
+    host.footprint.of ??= shapes.indexOf(host);
+    const { ring, holes, h, levels, base, roof, rise, ...shared } = host.footprint;
+    part.footprint = { ...shared, ...part.footprint };
+  }
+  // After that they take after larger parts: dormers are as gray as the roof they stand on.
+  const paints = new Map<number, Partial<Footprint>>();
+  for (const part of parts.sort((a, b) => b.area - a.area)) {
+    const { of } = part.footprint;
+    if (of === undefined) continue;
+    const { wall, color, roofColor } = part.footprint;
+    part.footprint = { ...paints.get(of), ...part.footprint };
+    paints.set(of, { ...stated({ wall, color, roofColor }), ...paints.get(of) });
+  }
+  // Where parts cover an outline, they replace it; drawing both would bury the
+  // detail in a box.
   const whole = shapes.filter((s) => {
     if (s.part) return false;
     let covered = 0;
     for (const p of parts) {
       const [x, z] = centroid(p.ring);
-      if (!p.footprint.base && inside(x, z, s.ring)) covered += p.area;
+      if (!p.footprint.base && insideRings(x, z, [s.ring])) covered += p.area;
     }
     return covered < s.area * 0.5;
   });
+  // The height of a landmark is that of its highest part. The walls that part
+  // rises from end where the parts above them begin.
+  for (const { footprint } of whole) {
+    const own = parts.filter((p) => footprint.of !== undefined && p.footprint.of === footprint.of);
+    const { h = Infinity, use } = footprint;
+    const bases = own.flatMap((p) => p.footprint.base ?? []);
+    const reached = own.some((p) => (p.footprint.h ?? 0) > h * 0.9);
+    if (bases.length && (reached || h === Infinity)) footprint.h = Math.min(h, ...bases);
+    else if (reached && use === 'worship') footprint.h = Math.round(h * 4.5) / 10;
+  }
   return [...whole, ...parts]
     .sort((a, b) => b.area - a.area)
     .slice(0, MAX_BUILDINGS)
@@ -563,11 +728,12 @@ export function rasterizeOsm(elements: OsmElement[], bbox: Bbox, res: number): n
   const areas: [(t: Tags) => boolean, number][] = [
     [
       (t) =>
-        (!!t.landuse && !/^(reservoir|basin)$/.test(t.landuse)) ||
+        (!!t.landuse && !/^(reservoir|basin|industrial|commercial|retail)$/.test(t.landuse)) ||
         !!t.leisure ||
         /^(wood|scrub)$/.test(t.natural ?? ''),
       VEGETATION,
     ],
+    [(t) => /^(beach|sand|dune|shingle)$/.test(t.natural ?? ''), SAND],
     [
       (t) =>
         t.natural === 'water' ||
@@ -585,13 +751,7 @@ export function rasterizeOsm(elements: OsmElement[], bbox: Bbox, res: number): n
     }
   };
   for (const [match, cls] of areas) fill(match, cls);
-  fillSea(
-    cells,
-    res,
-    elements
-      .filter((el) => el.tags?.natural === 'coastline' && el.geometry)
-      .map((el) => toGrid(el.geometry!, bbox, res)),
-  );
+  seaOf(elements, bbox, res).forEach((sea, i) => sea && (cells[i] = WATER));
   for (const el of elements) {
     const kind = el.tags?.waterway;
     if (!kind || !el.geometry || !(kind in WATERWAY_METERS) || el.tags?.tunnel) continue;

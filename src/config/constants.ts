@@ -14,8 +14,10 @@ export const APP_TAGLINE = 'Transform any 2D map into an explorable 3D world.';
 export const WORLD_SIZE = 420;
 /** Heightfield samples per side. */
 export const HEIGHTFIELD_RES = 176;
-/** Resolution maps are downsampled to for classification. */
-export const MAP_ANALYSIS_RES = 96;
+/** Cells along each side of the grid a map picture is read into. */
+export const MAP_ANALYSIS_RES = 192;
+/** Carriageway of an ordinary street, in metres. */
+export const BASE_ROAD_WIDTH = 6.2;
 
 export const STORAGE_PREFIX = 'atlas3d:';
 export const DB_NAME = 'atlas3d';
@@ -75,40 +77,50 @@ export interface LightingPresetDef {
   /** Emissive intensity of building windows. */
   windowGlow: number;
   exposure: number;
+  /** Light from the sky above and off the ground below, where the sun does not reach, and its strength. */
+  shade: [string, string, number];
+  /** How much of the sunlight the haze catches, and the height at which a third of it is left. */
+  haze: { glow: number; height: number };
+  /** Strength of the sun's rays through the haze; 0 where there are none to see. */
+  beams: number;
 }
 
 export const LIGHTING_PRESETS: Record<LightingPreset, LightingPresetDef> = {
   day: {
     label: 'Midday',
-    elevation: 48, azimuth: 130, sunIntensity: 4.6, sunColor: '#fff0da',
-    ambient: 0.72,
+    elevation: 48, azimuth: 130, sunIntensity: 6.6, sunColor: '#fff0da',
+    ambient: 0.75,
     sky: { turbidity: 1.8, rayleigh: 0.72, mieCoefficient: 0.003, mieDirectionalG: 0.78, air: [2.6, 0.42] },
-    zenith: '#3f78b5', background: '#c3d3de', fogColor: '#c3d2dd', fogBase: 0.0009,
-    clouds: 0.47, cloudColors: ['#ffffff', '#b7c4d2'], wind: 1, stars: false, windowGlow: 0, exposure: 1.05,
+    zenith: '#3f78b5', background: '#cddce6', fogColor: '#cddbe5', fogBase: 0.0009,
+    clouds: 0.47, cloudColors: ['#ffffff', '#b7c4d2'], wind: 1, stars: false, windowGlow: 0, exposure: 0.64,
+    shade: ['#cbdcf8', '#a0967a', 1.4], haze: { glow: 0.035, height: 95 }, beams: 0,
   },
   dawn: {
     label: 'Dawn',
-    elevation: 9, azimuth: 85, sunIntensity: 3.4, sunColor: '#ffcb94',
-    ambient: 0.62,
+    elevation: 9, azimuth: 85, sunIntensity: 5.4, sunColor: '#ffc48a',
+    ambient: 0.5,
     sky: { turbidity: 4, rayleigh: 1.1, mieCoefficient: 0.004, mieDirectionalG: 0.82, air: [1.5, 0.5] },
-    zenith: '#6d86a8', background: '#d9c5bd', fogColor: '#d8c4bb', fogBase: 0.0021,
-    clouds: 0.44, cloudColors: ['#ffe0c4', '#a59cab'], wind: 0.6, stars: false, windowGlow: 0.55, exposure: 1.1,
+    zenith: '#6d86a8', background: '#cfc5cd', fogColor: '#cac3cd', fogBase: 0.0017,
+    clouds: 0.44, cloudColors: ['#ffe0c4', '#a59cab'], wind: 0.6, stars: false, windowGlow: 0.55, exposure: 0.69,
+    shade: ['#8fb0f5', '#5f6478', 2], haze: { glow: 0.24, height: 42 }, beams: 0.9,
   },
   sunset: {
     label: 'Sunset',
     elevation: 6, azimuth: 255, sunIntensity: 3.8, sunColor: '#ff9a55',
-    ambient: 0.56,
+    ambient: 0.4,
     sky: { turbidity: 6, rayleigh: 1.5, mieCoefficient: 0.006, mieDirectionalG: 0.84, air: [1.45, 0.42] },
-    zenith: '#58688c', background: '#dba784', fogColor: '#d6a588', fogBase: 0.0017,
-    clouds: 0.48, cloudColors: ['#ffbd8a', '#8c7488'], wind: 0.8, stars: false, windowGlow: 0.95, exposure: 1.1,
+    zenith: '#58688c', background: '#dba784', fogColor: '#cfa692', fogBase: 0.0012,
+    clouds: 0.48, cloudColors: ['#ffbd8a', '#8c7488'], wind: 0.8, stars: false, windowGlow: 0.95, exposure: 0.66,
+    shade: ['#7f9ceb', '#5b566c', 1.35], haze: { glow: 0.22, height: 46 }, beams: 1,
   },
   night: {
     label: 'Night',
-    elevation: 34, azimuth: 200, sunIntensity: 0.8, sunColor: '#a9bdea',
+    elevation: 34, azimuth: 200, sunIntensity: 1.5, sunColor: '#a9bdea',
     ambient: 1.5,
     sky: null,
     zenith: '#0b1424', background: '#1d2a40', fogColor: '#1b2638', fogBase: 0.0013,
-    clouds: 0.34, cloudColors: ['#3a4a66', '#141d30'], wind: 0.6, stars: true, windowGlow: 1.35, exposure: 1.35,
+    clouds: 0.34, cloudColors: ['#3a4a66', '#141d30'], wind: 0.6, stars: true, windowGlow: 1.35, exposure: 0.9,
+    shade: ['#4468b4', '#22242e', 2.3], haze: { glow: 0.05, height: 70 }, beams: 0,
   },
   overcast: {
     label: 'Overcast',
@@ -116,7 +128,8 @@ export const LIGHTING_PRESETS: Record<LightingPreset, LightingPresetDef> = {
     ambient: 1.35,
     sky: null,
     zenith: '#87939e', background: '#aab4bb', fogColor: '#a9b3ba', fogBase: 0.0026,
-    clouds: 0.98, cloudColors: ['#c9d0d5', '#828d97'], wind: 1.25, stars: false, windowGlow: 0.3, exposure: 1.2,
+    clouds: 0.98, cloudColors: ['#c9d0d5', '#828d97'], wind: 1.25, stars: false, windowGlow: 0.3, exposure: 0.74,
+    shade: ['#b4bfc9', '#6d6f6c', 1.3], haze: { glow: 0.06, height: 80 }, beams: 0,
   },
   rain: {
     label: 'Rainy evening',
@@ -124,15 +137,17 @@ export const LIGHTING_PRESETS: Record<LightingPreset, LightingPresetDef> = {
     ambient: 1.3,
     sky: null,
     zenith: '#3f4a55', background: '#5f6b76', fogColor: '#5d6973', fogBase: 0.004,
-    clouds: 1, cloudColors: ['#7a8691', '#3b454f'], wind: 1.8, stars: false, windowGlow: 1.05, exposure: 1.3,
+    clouds: 1, cloudColors: ['#7a8691', '#3b454f'], wind: 1.8, stars: false, windowGlow: 1.05, exposure: 0.8,
+    shade: ['#6a7d92', '#33383d', 1.25], haze: { glow: 0.22, height: 60 }, beams: 0.6,
   },
   cyberpunk: {
     label: 'Cyberpunk night',
     elevation: 28, azimuth: 0, sunIntensity: 0.5, sunColor: '#93a2d8',
     ambient: 1.6,
     sky: null,
-    zenith: '#0b0d18', background: '#282537', fogColor: '#262335', fogBase: 0.0026,
-    clouds: 0.8, cloudColors: ['#4a4258', '#1b1927'], wind: 0.9, stars: false, windowGlow: 1.6, exposure: 1.35,
+    zenith: '#0b0d18', background: '#352c4d', fogColor: '#33294a', fogBase: 0.0034,
+    clouds: 0.8, cloudColors: ['#54446a', '#1b1927'], wind: 0.9, stars: false, windowGlow: 1.6, exposure: 0.88,
+    shade: ['#465aa8', '#7d3a68', 2.4], haze: { glow: 0.08, height: 60 }, beams: 0,
   },
 };
 
@@ -179,8 +194,8 @@ export const BUILDING_STYLES: Record<BuildingStyle, BuildingStyleDef> = {
   },
   cyberpunk: {
     label: 'Cyberpunk',
-    walls: ['#23262e', '#1d2027', '#2b2f3a', '#171a20', '#30343f'],
-    roofs: ['#14161c', '#1b1e26'],
+    walls: ['#3a3f4c', '#31353f', '#474d5d', '#2b2e38', '#525869'],
+    roofs: ['#262932', '#2f333f'],
     roofType: 'flat', floorHeight: 3.2, minFootprint: 8, maxFootprint: 17,
     roughness: 0.32, metalness: 0.3, windowColor: '#59f0ff', heightBias: 1.6,
   },
@@ -262,20 +277,25 @@ export const TERRAIN_PALETTES: Record<TerrainStyle, TerrainPalette> = {
 
 /**
  * Presets the "Optimize" command and quality settings map to. `leaves` is how
- * far (in metres) trees keep full and medium detail; `grass` counts tufts.
+ * far (in metres) trees keep full and medium detail; `grass` counts tufts;
+ * `film` is the post-processing pass, by its samples per pixel, and `focus` its depth of field; `mirror`
+ * is the resolution of reflections in water, as a share of the picture's.
  */
 export const QUALITY_LEVELS = {
   mobile: {
     label: 'Mobile', dpr: 1, shadows: false, shadowMap: 1024, vegetationScale: 0.4,
     leaves: [28, 95], grass: 0, cars: 24, people: 0, clouds: false,
+    film: 0, focus: false, mirror: 0,
   },
   balanced: {
     label: 'Balanced', dpr: 1.5, shadows: true, shadowMap: 2048, vegetationScale: 1,
     leaves: [60, 190], grass: 30000, cars: 70, people: 60, clouds: true,
+    film: 2, focus: false, mirror: 0.4,
   },
   quality: {
     label: 'Quality', dpr: 2, shadows: true, shadowMap: 4096, vegetationScale: 1,
     leaves: [105, 320], grass: 64000, cars: 120, people: 130, clouds: true,
+    film: 4, focus: true, mirror: 0.6,
   },
 } as const;
 

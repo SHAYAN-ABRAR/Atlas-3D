@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mulberry32, type Rng } from '@/lib/rng';
-import { WIND_GLSL, patch, bindWind } from './shaders';
-import type { BarkKind, LeafKind } from './textures';
+import { WIND_GLSL, after, bindWind, lamplit, patch, rimLight, translucent } from './shaders';
+import type { BarkKind, LeafKind, PbrTextures } from './textures';
 
 /**
  * Trees grown from a trunk: branches split and taper, and sprigs of leaves sit
@@ -349,9 +349,10 @@ const model = (
   grow: (level: number) => { wood: THREE.BufferGeometry; leaves: THREE.BufferGeometry },
 ): TreeModel => ({ species, bark, leaf, barkColor, levels: [0, 1, 2].map(grow) });
 
-/** The shapes a planting style draws from: conifers first, broadleaf second. */
+/** The shapes a planting style draws from: conifers first, or palms in a warm country, broadleaf second. */
 export function growSpecies(
   style: 'mixed' | 'pine' | 'oak' | 'palm' | 'sparse',
+  warm = false,
 ): [TreeModel[], TreeModel[]] {
   const oak = (seed: number, height: number) =>
     model('oak', 'furrowed', 'broad', '#8d7a66', (level) =>
@@ -402,7 +403,7 @@ export function growSpecies(
       return [[pine(8)], [scrub(6), scrub(13)]];
     default:
       return [
-        [spruce(3), pine(8)],
+        warm ? [palms(4, 6.8), palms(11, 8.2)] : [spruce(3), pine(8)],
         [oak(2, 6.8), birch(5), oak(9, 7.4)],
       ];
   }
@@ -435,19 +436,51 @@ const SWAY = /* glsl */ `
     // Instances are turned; the wind is not.
     push = push * mat3(instanceMatrix) / dot(instanceMatrix[0].xyz, instanceMatrix[0].xyz);
   #endif
-  transformed += push + flutter;`;
+  transformed += push + flutter;
+  vCrown = vec2(gust, reach);
+  #ifdef USE_INSTANCING
+    vCrown.y *= length(instanceMatrix[1].xyz);
+  #endif`;
 
 /** Lets a tree material (or its shadow) bend in the shared wind. */
 export function swaying<T extends THREE.Material>(material: T): T {
   return patch(material, 'sway', (shader) => {
     bindWind(shader);
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\nattribute float aSway;\n${WIND_GLSL}`)
+      .replace(
+        '#include <common>',
+        `#include <common>
+        attribute float aSway;
+        varying vec2 vCrown; // the gust blowing here, and the height above the roots
+        ${WIND_GLSL}`,
+      )
       .replace('#include <begin_vertex>', `#include <begin_vertex>\n${SWAY}`);
   });
 }
 
-/** Leaves let some sunlight through and keep their shape when far away. */
+const CROWN = '#define ATLAS_ABOVE vCrown.y\nvarying vec2 vCrown;';
+
+/** Bark, lit by the street's lamps. */
+export function barkMaterial(color: string, bark: PbrTextures): THREE.MeshStandardMaterial {
+  return patch(
+    swaying(
+      new THREE.MeshStandardMaterial({
+        color,
+        map: bark.map,
+        normalMap: bark.normal,
+        aoMap: bark.orm,
+        roughnessMap: bark.orm,
+      }),
+    ),
+    'bark',
+    (shader) => {
+      shader.fragmentShader = after(shader.fragmentShader, 'common', CROWN);
+      lamplit(shader);
+    },
+  );
+}
+
+/** Leaves let sunlight through, pale when the wind turns them, and keep their shape far away. */
 export function leafMaterial(texture: THREE.Texture): THREE.MeshStandardMaterial {
   return patch(
     swaying(
@@ -463,7 +496,17 @@ export function leafMaterial(texture: THREE.Texture): THREE.MeshStandardMaterial
     ),
     'leaf',
     (shader) => {
+      shader.fragmentShader = after(shader.fragmentShader, 'common', CROWN);
+      lamplit(shader);
+      translucent(shader);
+      rimLight(shader, '0.08');
       shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <color_fragment>',
+          /* glsl */ `#include <color_fragment>
+          // A gust shows the paler undersides of leaves; calm crowns stay deep and cool.
+          diffuseColor.rgb *= mix(vec3(0.88, 0.92, 0.94), vec3(1.2, 1.15, 1.02), smoothstep(0.05, 1.0, vCrown.x));`,
+        )
         .replace(
           '#include <alphatest_fragment>',
           /* glsl */ `
@@ -481,12 +524,12 @@ export function leafMaterial(texture: THREE.Texture): THREE.MeshStandardMaterial
         )
         .replace(
           '#include <lights_fragment_end>',
-          /* glsl */ `#include <lights_fragment_end>
-          #if NUM_DIR_LIGHTS > 0
-            float through = pow(max(0.0, dot(normalize(vViewPosition), -directionalLights[0].direction)), 3.0);
-            reflectedLight.directDiffuse += diffuseColor.rgb * vec3(1.0, 0.95, 0.55)
-              * directionalLights[0].color * through * 0.16;
-          #endif`,
+          `#include <lights_fragment_end>
+          // The far side of a crown, seen through its gaps, does not shine. And a leaf
+          // mirrors its neighbors more than the sky, or whole crowns would turn blue.
+          float sheen = smoothstep(-0.1, 0.6, dot(normal, normalize(vViewPosition)));
+          reflectedLight.indirectSpecular *= sheen * 0.3;
+          reflectedLight.directSpecular *= sheen;`,
         );
     },
   );

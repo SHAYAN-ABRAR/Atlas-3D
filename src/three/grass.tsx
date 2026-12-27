@@ -8,7 +8,7 @@ import { mulberry32 } from '@/lib/rng';
 import { groundColors } from '@/lib/terrain-color';
 import { useUIStore } from '@/stores/ui-store';
 import type { GeneratedWorld, WorldState } from '@/types/world';
-import { WIND_GLSL, patch, bindWind } from './shaders';
+import { UNREFLECTED, WIND_GLSL, bindWind, lamplit, patch, translucent } from './shaders';
 
 /** Grass grows in a square of this half-width around the point the camera looks at. */
 const REACH = { mobile: 0, balanced: 38, quality: 50 } as const;
@@ -146,6 +146,8 @@ export function Grass({
       (shader) => {
         Object.assign(shader.uniforms, uniforms);
         bindWind(shader);
+        lamplit(shader);
+        translucent(shader);
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
@@ -200,6 +202,8 @@ export function Grass({
             vec3 earth = texture2D(uTint, cell).rgb;
             float tone = 0.8 + aTuft.w * 0.3 + (clump - 0.5) * 0.3;
             vec3 tip = earth * vec3(1.02, 1.2, 0.66) + vec3(0.006, 0.012, 0.0);
+            // Blades bent over by a gust catch the light, so waves of it run across a meadow.
+            tip *= mix(vec3(0.86, 0.9, 0.96), vec3(1.26, 1.2, 1.0), smoothstep(0.1, 1.1, gust));
             vBlade = mix(earth * 0.4, tip, t) * tone;`,
           );
         shader.fragmentShader = shader.fragmentShader
@@ -224,6 +228,7 @@ export function Grass({
   const mesh = useMemo(() => {
     const m = new THREE.Mesh(geometry, material);
     m.name = 'grass';
+    m.layers.set(UNREFLECTED);
     m.frustumCulled = false; // blades are placed by the shader
     m.receiveShadow = true;
     m.userData.helper = true; // stays out of model exports

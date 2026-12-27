@@ -1,13 +1,13 @@
 /**
  * Street life: cars that follow lanes, keep their distance, slow for bends and
- * take turns at junctions, and people who walk the sidewalks. Pure simulation,
- * so it runs in tests without a renderer.
+ * take turns at junctions, and people who walk the sidewalks step by step. Pure
+ * simulation, so it runs in tests without a renderer.
  */
 
 import { mulberry32, type Rng } from '@/lib/rng';
 import type { GeneratedWorld } from '@/types/world';
-import { CURB_WIDTH, SIDEWALK_WIDTH } from './worldgen/grading';
-import type { RoadSurface } from './worldgen/road-profile';
+import { CURB_HEIGHT, CURB_WIDTH, SIDEWALK_WIDTH } from './worldgen/grading';
+import { FREE, roomBeside, type RoadSurface } from './worldgen/road-profile';
 
 /* ------------------------------------------------------------------ */
 /* Tracks                                                              */
@@ -41,7 +41,7 @@ export class Track {
     return lo;
   }
 
-  at(s: number, out: { x: number; y: number; z: number }): void {
+  at(s: number, out: Point): void {
     const i = this.segment(s);
     const span = this.s[i + 1] - this.s[i] || 1;
     const t = Math.min(1, Math.max(0, (s - this.s[i]) / span));
@@ -52,6 +52,11 @@ export class Track {
     out.z = p[a + 2] + (p[a + 5] - p[a + 2]) * t;
   }
 }
+
+type Point = { x: number; y: number; z: number };
+
+/** The same angle between -π and π. */
+const wrap = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
 
 /** Comfortable sideways acceleration, m/s². */
 const LATERAL = 2.3;
@@ -251,10 +256,29 @@ export interface Car {
   presence: number;
   leaving: boolean;
   granted: boolean;
+  /** Metres driven, which is all that turns the wheels. */
+  rolled: number;
+  /** Where the body points; NaN until it has stood on the road once. */
+  heading: number;
+  /** Front wheels against the body, positive to the left. */
+  steer: number;
+  braking: boolean;
+  /** The body on its springs: nose down and left side up, in radians, and how fast both change. */
+  dive: number;
+  diveRate: number;
+  lean: number;
+  leanRate: number;
 }
 
 const MIN_GAP = 2;
 const HEADWAY = 1.15;
+
+/** How far a body tips per m/s² it is pulled with. */
+const DIVE = 0.0075;
+const LEAN = 0.009;
+/** Springs that swing one and a half times a second and settle after two swings. */
+const SPRING = 95;
+const DAMPING = 7.5;
 
 export class Traffic {
   readonly cars: Car[] = [];
@@ -296,6 +320,14 @@ export class Traffic {
       presence: 1,
       leaving: false,
       granted: false,
+      rolled: 0,
+      heading: NaN,
+      steer: 0,
+      braking: false,
+      dive: 0,
+      diveRate: 0,
+      lean: 0,
+      leanRate: 0,
     };
   }
 
@@ -329,6 +361,7 @@ export class Traffic {
         presence: anywhere ? 1 : 0,
         leaving: false,
         granted: false,
+        heading: NaN,
       });
       queue.push(car);
       queue.sort((a, b) => b.s - a.s);
@@ -366,6 +399,7 @@ export class Traffic {
   }
 
   step(dt: number): void {
+    if (dt <= 0) return; // the first frame has no length, and accelerations divide by it
     for (const car of this.cars) {
       const lane = this.lanes[car.lane];
       const queue = this.queues[car.lane];
@@ -428,8 +462,11 @@ export class Traffic {
       const v = Math.max(0, car.v + car.a * dt);
       // Never roll through whatever is ahead, however long the frame was.
       const travel = Math.min(((car.v + v) / 2) * dt, Math.max(0, gap - 0.3));
+      const before = car.v;
       car.v = travel > 0 || v < car.v ? v : 0;
       car.s += travel;
+      car.rolled += travel;
+      const pull = (car.v - before) / dt;
 
       if (car.next < 0 && remaining < car.length * 0.8) car.leaving = true;
       car.presence = car.leaving
@@ -438,7 +475,31 @@ export class Traffic {
 
       if (car.s >= lane.track.length) this.advance(car);
       else if (car.leaving && car.presence === 0) this.recycle(car);
+      this.ride(car, pull, dt);
     }
+  }
+
+  private readonly axles: Point[] = [0, 0, 0].map(() => ({ x: 0, y: 0, z: 0 }));
+
+  /** Steers the front wheels along the path, and lets the body dive and lean on its springs. */
+  private ride(car: Car, pull: number, dt: number) {
+    const [front, rear, ahead] = this.axles;
+    const axle = car.length * 0.3;
+    this.pointAt(car, axle, front);
+    this.pointAt(car, -axle, rear);
+    this.pointAt(car, axle + 0.8, ahead);
+    const heading = Math.atan2(front.x - rear.x, front.z - rear.z);
+    const turned = Number.isNaN(car.heading) ? 0 : wrap(heading - car.heading);
+    car.heading = heading;
+    const steer = wrap(Math.atan2(ahead.x - front.x, ahead.z - front.z) - heading);
+    car.steer += (Math.min(0.6, Math.max(-0.6, steer)) - car.steer) * Math.min(1, dt * 8);
+    car.braking = car.v < 0.2 || pull < -0.7;
+
+    const sideways = Math.min(5, Math.max(-5, (car.v * turned) / dt));
+    car.diveRate += ((-DIVE * pull - car.dive) * SPRING - car.diveRate * DAMPING) * dt;
+    car.dive += car.diveRate * dt;
+    car.leanRate += ((LEAN * sideways - car.lean) * SPRING - car.leanRate * DAMPING) * dt;
+    car.lean += car.leanRate * dt;
   }
 
   private advance(car: Car) {
@@ -475,7 +536,7 @@ export class Traffic {
   }
 
   /** Point on the car's path `offset` metres ahead of its middle, across lane changes. */
-  pointAt(car: Car, offset: number, out: { x: number; y: number; z: number }): void {
+  pointAt(car: Car, offset: number, out: Point): void {
     const s = car.s + offset;
     const { track } = this.lanes[car.lane];
     if (s < 0 && car.previous >= 0) {
@@ -499,6 +560,20 @@ interface WalkEdge {
   b: string;
 }
 
+/** Share of a stride a foot spends on the ground; above a half, one foot always does. */
+const STANCE = 0.6;
+/** From the middle of the body to the middle of a foot. */
+const STANCE_WIDTH = 0.085;
+
+/** The sole of a foot under its ankle, in the world. */
+export interface Foot extends Point {
+  /** Where it left the ground, or where it stands. */
+  from: Point;
+  planted: boolean;
+  /** Toes down (rolling off) or up (striking), in radians. */
+  tilt: number;
+}
+
 export interface Walker {
   edge: number;
   /** 1 walks from a to b, -1 the other way. */
@@ -507,9 +582,16 @@ export interface Walker {
   speed: number;
   /** Sideways offset, so people do not share one line. */
   aside: number;
-  /** Distance walked, which drives the stride. */
-  walked: number;
+  /** How far through its stride, 0..1: the left foot strikes at 0, the right one at a half. */
+  phase: number;
+  /** Left and right. */
+  feet: [Foot, Foot];
   heading: number;
+  /** Cosine of the angle still to turn before it looks where it is going. */
+  facing: number;
+  /** Where the body was last; NaN before its first step. */
+  x: number;
+  z: number;
   look: number;
 }
 
@@ -524,7 +606,7 @@ export class Pedestrians {
     options: { sidewalks: boolean; paved: boolean },
     private rng: Rng = mulberry32(11),
   ) {
-    const curb = options.paved ? 0.15 : 0;
+    const curb = options.paved ? CURB_HEIGHT : 0;
     const walkOf = (ribbon: number) => {
       const road = surface.profiles[ribbon];
       return options.sidewalks ? (road.walk ?? SIDEWALK_WIDTH) : 0;
@@ -545,6 +627,12 @@ export class Pedestrians {
       for (const side of [1, -1]) {
         const limits = side > 0 ? road.limitRight : road.limitLeft;
         const points: number[] = [];
+        // Nobody walks on this side where another street takes its place, or
+        // on the pavement of one whose sidewalks are mapped on their own.
+        const wanted = CURB_WIDTH + walkOf(ribbon);
+        const closed = (i: number) =>
+          rise ? !roomBeside(road, i, side, wanted) : road.seam[side > 0 ? 0 : 1][i] < FREE;
+        if (options.paved && Array.from(road.s).some((_, i) => closed(i))) continue;
         for (let i = 0; i < road.n; i++) {
           const offset = Math.min(road.width / 2 + offsetOf(ribbon), limits[i]) * side;
           points.push(
@@ -559,7 +647,7 @@ export class Pedestrians {
     for (const corner of surface.corners) {
       const a = offsetOf(corner.from.ribbon);
       const b = offsetOf(corner.to.ribbon);
-      if (a > 0 !== b > 0) continue;
+      if (a > 0 !== b > 0 || (a > 0 && !Math.min(...corner.room))) continue;
       const points = corner
         .curve(Math.min(a, b))
         .flatMap(([x, z]) => [
@@ -581,8 +669,19 @@ export class Pedestrians {
         s: rng() * this.edges[edge].track.length,
         speed: 1.05 + rng() * 0.55,
         aside: (rng() - 0.5) * 0.9,
-        walked: rng() * 10,
+        phase: rng(),
+        feet: [0, 1].map(() => ({
+          x: 0,
+          y: 0,
+          z: 0,
+          from: { x: 0, y: 0, z: 0 },
+          planted: false,
+          tilt: 0,
+        })) as [Foot, Foot],
         heading: NaN,
+        facing: 1,
+        x: NaN,
+        z: NaN,
         look: rng(),
       });
     }
@@ -598,9 +697,9 @@ export class Pedestrians {
   step(dt: number): void {
     for (const w of this.walkers) {
       const edge = this.edges[w.edge];
-      const travel = w.speed * dt;
+      // Whoever turns round does so on the spot and only then walks on.
+      const travel = w.speed * dt * Math.max(0, w.facing);
       w.s += travel * w.direction;
-      w.walked += travel;
       if (w.s >= 0 && w.s <= edge.track.length) continue;
       const node = w.direction > 0 ? edge.b : edge.a;
       const options = (this.nodes.get(node) ?? []).filter((id) => id !== w.edge);
@@ -616,19 +715,64 @@ export class Pedestrians {
     }
   }
 
-  /** Position and facing. `dt` eases the turn so nobody spins on the spot. */
-  poseAt(w: Walker, dt: number, out: { x: number; y: number; z: number }): number {
+  /** Position and facing, and steps with the feet. `dt` eases the turn so nobody spins on the spot. */
+  poseAt(w: Walker, dt: number, out: Point): number {
     const { track } = this.edges[w.edge];
     const i = track.segment(w.s) * 3;
     const dx = (track.pts[i + 3] - track.pts[i]) * w.direction;
     const dz = (track.pts[i + 5] - track.pts[i + 2]) * w.direction;
     const target = Math.atan2(dx, dz);
     if (Number.isNaN(w.heading)) w.heading = target;
-    const turn = Math.atan2(Math.sin(target - w.heading), Math.cos(target - w.heading));
-    w.heading += turn * Math.min(1, dt * 5);
+    const turn = wrap(target - w.heading) * Math.min(1, dt * 5);
+    w.heading += turn;
+    w.facing = Math.cos(target - w.heading);
     track.at(w.s, out);
     out.x += Math.cos(w.heading) * w.aside;
     out.z -= Math.sin(w.heading) * w.aside;
+    const slope = ((track.pts[i + 4] - track.pts[i + 1]) * w.direction) / (Math.hypot(dx, dz) || 1);
+    this.stepWith(w, out, slope, Math.abs(turn));
     return w.heading;
+  }
+
+  /**
+   * A foot on the ground stays exactly where it was put down while the body
+   * passes over it. The other swings to where the body will be half a step
+   * before it next needs a leg to stand on.
+   */
+  private stepWith(w: Walker, body: Point, slope: number, turned: number) {
+    const [sin, cos] = [Math.sin(w.heading), Math.cos(w.heading)];
+    const first = Number.isNaN(w.x);
+    const ahead = first ? 0 : (body.x - w.x) * sin + (body.z - w.z) * cos;
+    w.x = body.x;
+    w.z = body.z;
+    const stride = 0.7 + 0.42 * w.speed;
+    // Turning on the spot takes small steps too.
+    w.phase = (w.phase + Math.max(0, ahead) / stride + turned * 0.18) % 1;
+    w.feet.forEach((foot, k) => {
+      const p = (w.phase + k / 2) % 1;
+      const side = k ? -STANCE_WIDTH : STANCE_WIDTH; // facing +z, left is +x
+      // Below the body when half the stance is over.
+      const along = (STANCE / 2 - (p < STANCE ? p : p - 1)) * stride;
+      const x = body.x + sin * along + cos * side;
+      const y = body.y + slope * along;
+      const z = body.z + cos * along - sin * side;
+      if (p < STANCE) {
+        if (!foot.planted) Object.assign(foot, { planted: true, from: { x, y, z } });
+        Object.assign(foot, foot.from);
+        // The heel strikes first and leaves first.
+        foot.tilt =
+          p < 0.09 ? -0.34 * (1 - p / 0.09) : 0.75 * Math.max(0, (p - 0.36) / 0.24) ** 1.6;
+        return;
+      }
+      if (first) Object.assign(foot.from, { x, y, z });
+      foot.planted = false;
+      const t = (p - STANCE) / (1 - STANCE);
+      const swing = t * t * (3 - 2 * t);
+      foot.x = foot.from.x + (x - foot.from.x) * swing;
+      foot.z = foot.from.z + (z - foot.from.z) * swing;
+      foot.y =
+        foot.from.y + (y - foot.from.y) * swing + 0.075 * Math.sin(Math.PI * t) * (1 - 0.4 * t);
+      foot.tilt = 0.75 - 1.09 * swing;
+    });
   }
 }

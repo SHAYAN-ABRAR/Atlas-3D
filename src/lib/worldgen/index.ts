@@ -1,12 +1,18 @@
 import { HEIGHTFIELD_RES, WORLD_SIZE } from '@/config/constants';
 import { clamp, hashText } from '@/lib/utils';
-import type { GeneratedWorld, MapAnalysis, WorldState } from '@/types/world';
-import { UNPAVED_STYLES, generateCity } from './city';
-import { gradeRoads } from './grading';
-import { buildHeightfield, makeSampler } from './heightfield';
-import { buildPlaceHeightfield } from './place';
-import { cutRoadbeds } from './road-profile';
+import { SAND, WATER } from '@/lib/classify';
+import { insideRings } from '@/lib/polygon';
+import type { GeneratedWorld, GroundCut, MapAnalysis, WorldState } from '@/types/world';
+import { generateCity } from './city';
+import { closeCuts, steppedSampler } from './cuts';
+import { YARD, gradeLots, gradeRoads, samplesAround } from './grading';
+import { buildHeightfield, makeSampler, maskOf } from './heightfield';
+import { along } from './near';
+import { buildPlaceHeightfield, outlineOf } from './place';
+import { PROMENADE, finishQuays, layQuays } from './quays';
+import { cutRoadbeds, raiseWalls } from './road-profile';
 import { generateVegetation } from './vegetation';
+import { pavedGround } from './yards';
 
 /**
  * Pure, deterministic world derivation. Cached so cosmetic changes
@@ -54,8 +60,8 @@ function genKey(world: WorldState): string {
   ]);
 }
 
-/** About 4 m between ground samples for real places, however large they are. */
-const placeResolution = (size: number) => clamp(Math.round(size / 4) + 1, HEIGHTFIELD_RES, 401);
+/** About 3 m between ground samples for real places, however large they are. */
+const placeResolution = (size: number) => clamp(Math.round(size / 3) + 1, HEIGHTFIELD_RES, 481);
 
 export function generateWorld(world: WorldState): GeneratedWorld {
   const key = genKey(world);
@@ -76,73 +82,81 @@ export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWor
   const t0 = performance.now();
   const analysis = world.map.enabled ? world.map.analysis : null;
   const geo = analysis?.geo ?? null;
+  const mapped = !!(geo ?? analysis?.footprints);
   const size = geo ? geo.sideMeters : WORLD_SIZE;
   const res = geo ? placeResolution(size) : HEIGHTFIELD_RES;
 
   const { heights, waterLevel, waterAt, apronAt, seaLevelOffset } = geo
     ? buildPlaceHeightfield(world, analysis!, res, size)
     : buildHeightfield(world, res, size);
-  let sampler = makeSampler(heights, res, size);
+  const grid = { heights, res, size };
+  const cuts = new Map<number, GroundCut>();
+  const sampler = steppedSampler(grid, cuts);
 
   const { roads, polylines, centerlines, junctions, buildings } = generateCity(
     world,
     sampler,
     waterLevel,
     size,
+    waterAt,
   );
 
   const half = size / 2;
   const cell = size / (res - 1);
+  const streets = centerlines ?? polylines;
 
-  const roadway = gradeRoads(heights, res, size, centerlines ?? polylines, {
+  const locks = new Uint8Array(heights.length);
+  const quays = world.water.enabled ? layQuays(grid, waterAt, streets, buildings, locks) : [];
+  const natural = makeSampler(heights.slice(), res, size);
+  const lots = buildings
+    .filter((b) => !b.base)
+    .map((b) => ({ b, near: samplesAround(grid, outlineOf(b), YARD) }));
+  const built = new Uint8Array(heights.length);
+  const covered = new Uint8Array(heights.length);
+  for (const { near } of lots)
+    for (const { k, distance } of near) {
+      if (distance < 3.5) built[k] = 1;
+      if (distance === 0) covered[k] = 1;
+    }
+  const roadway = gradeRoads(grid, streets, {
     waterAt,
     waterEnabled: world.water.enabled,
-    sidewalks: world.roads.sidewalks && !UNPAVED_STYLES.has(world.city.style),
+    junctions,
+    locks,
+    built,
   });
-  sampler = makeSampler(heights, res, size);
 
-  // Settle each building onto a flat pad so nothing floats or clips. Road
+  // The ground floor lies level with the pavement at the front door. Road
   // grading can pull shoreline lots down after placement — drop those
   // instead of leaving a building poking out of the water.
-  const settled: typeof buildings = [];
-  for (const b of buildings) {
+  const settled = buildings.filter((b) => {
+    const walls = outlineOf(b);
+    const ground = walls.map(([x, z]) => sampler(x, z));
+    const front = b.front ?? (mapped ? undefined : 0);
+    const level =
+      front === undefined
+        ? ground.reduce((sum, y) => sum + y, 0) / ground.length
+        : (ground[front] + ground[(front + 1) % ground.length]) / 2;
+    // On a steep slope the hill hides two storeys at the back and no more.
+    b.y = Math.max(level, Math.max(...ground) - 6);
     // Mapped buildings are really there, so they stay even on a shoreline.
-    b.y = geo ? Math.max(sampler(b.x, b.z), waterAt(b.x, b.z) + 0.6) : sampler(b.x, b.z);
-    if (!geo && b.y < waterLevel + 0.5) continue;
-    settled.push(b);
-    const rad = Math.max(b.w, b.d) * 0.72 + cell;
-    const x0 = Math.max(0, Math.floor((b.x - rad + half) / cell));
-    const x1 = Math.min(res - 1, Math.ceil((b.x + rad + half) / cell));
-    const z0 = Math.max(0, Math.floor((b.z - rad + half) / cell));
-    const z1 = Math.min(res - 1, Math.ceil((b.z + rad + half) / cell));
-    for (let z = z0; z <= z1; z++) {
-      for (let x = x0; x <= x1; x++) {
-        const wx = -half + x * cell;
-        const wz = -half + z * cell;
-        const d = Math.hypot(wx - b.x, wz - b.z) / rad;
-        if (d > 1) continue;
-        const i = z * res + x;
-        // Never lift the pavement of the street next door.
-        const blend = 0.9 * (1 - d * d) * (1 - roadway[i]);
-        heights[i] = heights[i] + (b.y - heights[i]) * blend;
-      }
+    if (geo) b.y = Math.max(b.y, waterAt(b.x, b.z) + 0.6);
+    return geo || b.y >= waterLevel + 0.5;
+  });
+  // What hangs above the ground belongs to the building below it.
+  for (const b of settled)
+    if (b.base) {
+      const host = settled.find((o) => !o.base && insideRings(b.x, b.z, [outlineOf(o)]));
+      b.y = host?.y ?? b.y;
     }
-  }
-  sampler = makeSampler(heights, res, size);
-  // Foundations reach the lowest ground under the building.
-  for (const b of settled) {
-    const c = Math.cos(b.rotation);
-    const s = Math.sin(b.rotation);
-    let low = b.y;
-    for (const [lx, lz] of [
-      [-b.w / 2, -b.d / 2],
-      [b.w / 2, -b.d / 2],
-      [b.w / 2, b.d / 2],
-      [-b.w / 2, b.d / 2],
-    ])
-      low = Math.min(low, sampler(b.x + c * lx + s * lz, b.z - s * lx + c * lz));
-    b.footing = low;
-  }
+  const kept = new Set(settled);
+  gradeLots(
+    heights,
+    lots.filter(({ b }) => kept.has(b)).map(({ b, near }) => ({ near, level: b.y })),
+    roadway,
+    locks,
+  );
+  finishQuays(grid, quays, roadway, built, cuts);
 
   // Occupancy grid so trees keep clear of streets and lots.
   const OCC = geo ? clamp(Math.round(size / 2.5), 128, 640) : 128;
@@ -164,6 +178,14 @@ export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWor
       mark(r.ax + (r.bx - r.ax) * t, r.az + (r.bz - r.az) * t, r.width * 0.5 + 2);
     }
   }
+  // Quays keep the paving along the water clear.
+  for (const { pts } of quays)
+    pts.forEach((a, i) => {
+      const b = pts[i + 1];
+      if (!b) return;
+      const by = PROMENADE / 2 / (Math.hypot(b.x - a.x, b.z - a.z) || 1);
+      mark(a.x + (a.z - b.z) * by, a.z + (b.x - a.x) * by, PROMENADE / 2 + 0.6);
+    });
   const isOccupied = (x: number, z: number) => {
     const gx = Math.floor((x + half) * occScale);
     const gz = Math.floor((z + half) * occScale);
@@ -171,7 +193,23 @@ export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWor
     return occ[gz * OCC + gx] === 1;
   };
 
-  const trees = generateVegetation(world, sampler, waterAt, size, isOccupied);
+  const sampleAt = (x: number, z: number) =>
+    Math.round((z + half) / cell) * res + Math.round((x + half) / cell);
+  // Nothing grows through a roof, wherever a map puts a tree.
+  const trees = generateVegetation(world, sampler, waterAt, size, isOccupied, polylines).filter(
+    ({ x, z }) => !covered[sampleAt(x, z)],
+  );
+
+  let sand: Float32Array | undefined;
+  if (analysis?.cells.includes(SAND)) {
+    const [beach, wet] = [SAND, WATER].map((cls) => maskOf(analysis, (c) => c === cls, 1));
+    sand = heights.map((_, k) => {
+      const gx = ((k % res) / (res - 1)) * analysis.width;
+      const gz = (Math.floor(k / res) / (res - 1)) * analysis.height;
+      // Down to the water's edge: only what lies on land counts.
+      return Math.min(1, beach(gx, gz) / Math.max(0.15, 1 - wet(gx, gz)));
+    });
+  }
 
   // Stats
   let underwater = 0;
@@ -192,6 +230,18 @@ export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWor
     size,
     res,
     heights,
+    cuts,
+    quays,
+    ...(mapped && {
+      paved: pavedGround(
+        grid,
+        { covered, water: locks },
+        { streets, quays },
+        analysis!,
+        world.seed,
+      ),
+    }),
+    sand,
     waterLevel,
     roads,
     roadPolylines: polylines,
@@ -222,7 +272,22 @@ export function buildWorld(world: WorldState, key = genKey(world)): GeneratedWor
     },
   };
 
+  raiseWalls(generated, world.water.enabled, natural);
   cutRoadbeds(generated, world.water.enabled);
+  closeCuts(cuts, grid);
+  for (const b of settled) {
+    const walls = outlineOf(b);
+    // Foundations reach the lowest ground along the walls.
+    b.footing = along(walls, cell / 2, true).reduce(
+      (low, { x, z }) => Math.min(low, sampler(x, z) - 0.1),
+      b.y,
+    );
+    b.shopfronts = b.fronts?.filter((i) =>
+      along([walls[i], walls[(i + 1) % walls.length]], 4).every(
+        ({ x, z, dx, dz }) => Math.abs(sampler(x - dz * 1.5, z + dx * 1.5) - b.y) < 1.1,
+      ),
+    );
+  }
   generated.ms = performance.now() - t0;
   return generated;
 }

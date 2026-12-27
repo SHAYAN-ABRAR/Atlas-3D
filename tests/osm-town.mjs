@@ -101,9 +101,14 @@ export function createTown({ lat, lon } = TOWN, { coast = false } = {}) {
     ],
   });
   way({ waterway: 'canal', width: '12' }, [at(-480, 235), at(-280, 232), at(-90, 240), at(40, 480)]);
-  if (coast)
+  if (coast) {
     // Water lies on the right of the way: this one runs west, so the sea is north.
     way({ natural: 'coastline' }, [at(700, -330), at(0, -320), at(-700, -335)]);
+    way(
+      { natural: 'beach' },
+      closed([at(700, -340), at(0, -330), at(-700, -345), at(-700, -290), at(0, -280), at(700, -290)]),
+    );
+  }
 
   // Buildings line both sides of every block.
   const box = (u, v, w, d, turn = 0) => {

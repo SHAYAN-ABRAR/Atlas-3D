@@ -1,17 +1,15 @@
+import { BUILDING, ROAD, VEGETATION, WATER } from '@/lib/classify';
 import { MAX_AREA_METERS, MIN_AREA_METERS, bboxAround, type LatLon } from '@/lib/geo';
 import { clamp } from '@/lib/utils';
 import type { GeoReference, MapAnalysis } from '@/types/world';
-import { fetchElevation } from './elevation';
+import { fetchElevation, groundFrom } from './elevation';
 import {
-  BUILDING,
-  ROAD,
-  VEGETATION,
-  WATER,
   extractFootprints,
   extractRoadPaths,
   extractTrees,
   fetchOsm,
   rasterizeOsm,
+  seaOf,
 } from './osm';
 
 /** Grid cells per side for real places: about 5 m per cell at the default size. */
@@ -63,9 +61,9 @@ export async function buildPlace(
   onStatus?.('Reading footprints, streets and terrain…');
   await breathe();
   const cells = rasterizeOsm(elements, bbox, PLACE_GRID);
-  const counts = [0, 0, 0, 0, 0];
-  for (const c of cells) counts[c]++;
-  const share = (cls: number) => counts[cls] / cells.length;
+  const share = (cls: number) => cells.filter((c) => c === cls).length / cells.length;
+  const footprints = extractFootprints(elements, bbox, PLACE_GRID);
+  const sea = seaOf(elements, bbox, PLACE_GRID);
   await breathe();
 
   return {
@@ -78,9 +76,11 @@ export async function buildPlace(
       location: request.name,
       source: 'osm',
       roadPaths: extractRoadPaths(elements, bbox, PLACE_GRID),
-      footprints: extractFootprints(elements, bbox, PLACE_GRID),
+      footprints,
       treePoints: extractTrees(elements, bbox, PLACE_GRID),
-      ...(elevation ? { elevation } : {}),
+      ...(elevation
+        ? { elevation: groundFrom(elevation, footprints, cells, sea, sideMeters) }
+        : {}),
       geo: {
         lat: request.lat,
         lon: request.lon,

@@ -5,7 +5,17 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { downloadBlob } from '@/lib/utils';
 
 /** Attributes only this app's shaders read. Other programs would carry them as dead weight. */
-const PRIVATE_ATTRIBUTES = ['aGrow', 'aSurface', 'aLane', 'aSway', 'aRock'];
+const PRIVATE_ATTRIBUTES = [
+  'aGrow',
+  'aEdge',
+  'aSurface',
+  'aLane',
+  'aSway',
+  'aRock',
+  'aPaved',
+  'aDepth',
+  'waterDepth',
+];
 
 function shareable(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
   const copy = geometry.clone();
@@ -35,6 +45,9 @@ export function bakeWorldGroup(root: THREE.Object3D): THREE.Group {
       const clones = sourceMaterials.map((source) => {
         const material = source.clone();
         if (instanceColors) material.vertexColors = true;
+        // glTF keeps both in one texture, as ours do. Merging them needs a canvas, and ours are plain data.
+        if (material instanceof THREE.MeshStandardMaterial)
+          material.metalnessMap ??= material.roughnessMap;
         return material;
       });
       return Array.isArray(mesh.material) ? clones : clones[0];

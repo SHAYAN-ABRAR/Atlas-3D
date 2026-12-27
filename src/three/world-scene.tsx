@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, type Ref } from 'react';
+import { useEffect, useLayoutEffect, useMemo, type Ref } from 'react';
 import type * as THREE from 'three';
 import type { LayerVisibility } from '@/stores/ui-store';
 import type { GeneratedWorld, WorldState } from '@/types/world';
@@ -10,6 +10,7 @@ import { Grass } from './grass';
 import { createGroundMap } from './ground-map';
 import { Particles } from './particles';
 import { Roads } from './roads';
+import { share } from './shaders';
 import { Terrain } from './terrain';
 import { StreetLife } from './traffic';
 import { Vegetation } from './vegetation';
@@ -34,12 +35,13 @@ export function WorldScene({
     [gen, world.roads.sidewalks, layers.buildings],
   );
   useEffect(() => () => groundMap.dispose(), [groundMap]);
+  useLayoutEffect(() => share('plan', groundMap, gen.size), [groundMap, gen.size]);
 
   return (
     <>
       <Atmosphere gen={gen} world={world} />
       <group ref={exportRef} name="atlas-world">
-        {layers.terrain && <Terrain gen={gen} world={world} groundMap={groundMap} />}
+        {layers.terrain && <Terrain gen={gen} world={world} />}
         {layers.water && world.water.enabled && <Water gen={gen} world={world} />}
         {layers.roads && <Roads gen={gen} world={world} />}
         {layers.buildings && <Buildings gen={gen} world={world} />}

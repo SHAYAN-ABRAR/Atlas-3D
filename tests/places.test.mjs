@@ -6,9 +6,13 @@ import { TOWN, createRelief, createTown } from './osm-town.mjs';
 const load = createLoader();
 const geo = load('@/lib/geo');
 const osm = load('@/services/osm');
+const { groundFrom } = load('@/services/elevation');
 const { DEFAULT_WORLD } = load('@/config/constants');
 const { generateWorld } = load('@/lib/worldgen');
-const { orientedBox } = load('@/lib/worldgen/place');
+const { DRY, orientedBox, outlineOf, placeBuildings } = load('@/lib/worldgen/place');
+const { along } = load('@/lib/worldgen/near');
+const { insideRings } = load('@/lib/polygon');
+const { roadSurface } = load('@/lib/worldgen/road-profile');
 const { buildSharedNodeNetwork } = load('@/lib/worldgen/road-network');
 const near = (actual, expected, tolerance, message) =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${message ?? ''} ${actual} != ${expected}`);
@@ -17,17 +21,20 @@ const near = (actual, expected, tolerance, message) =>
 function analyzeTown(options = {}) {
   const elements = createTown(TOWN, options);
   const bbox = geo.bboxAround(TOWN, TOWN.sideMeters);
+  const cells = osm.rasterizeOsm(elements, bbox, 192);
+  const footprints = osm.extractFootprints(elements, bbox, 192);
+  const sea = osm.seaOf(elements, bbox, 192);
   return {
     width: 192,
     height: 192,
-    cells: osm.rasterizeOsm(elements, bbox, 192),
+    cells,
     sourceName: 'test',
     source: 'osm',
     location: 'Testville',
     roadPaths: osm.extractRoadPaths(elements, bbox, 192),
-    footprints: osm.extractFootprints(elements, bbox, 192),
+    footprints,
     treePoints: osm.extractTrees(elements, bbox, 192),
-    elevation: createRelief(),
+    elevation: groundFrom(createRelief(), footprints, cells, sea, TOWN.sideMeters),
     geo: { ...TOWN, bbox, method: 'search', countryCode: 'bd' },
     coverage: { water: 0, vegetation: 0, road: 0, building: 0 },
   };
@@ -124,6 +131,27 @@ test('footprints keep position, size and height, and mapped parts replace their 
   assert.ok(footprints.length > 250);
 });
 
+test('mapped parts rest on the roof below them, while arches and bridges between towers stay open', () => {
+  const part = (x, z, w, d, base, h) => ({
+    ring: [-w, -d, w, -d, w, d, -w, d].map((v, i) => 96 + v / 2 + (i % 2 ? z : x)),
+    base,
+    h,
+  });
+  const footprints = [
+    // A church. Both parts of its nave start too high, and overlap each other and a turret.
+    part(0, 0, 40, 18, 0, 25), part(4, 0, 28, 11, 30, 34), part(-2, 0, 17, 11, 30, 34), part(-10, -6, 3, 3, 0, 36),
+    // An arch between two houses, over a street.
+    part(-70, 0, 10, 10, 0, 12), part(-50, 0, 10, 10, 0, 12), part(-60, 0, 11, 8, 4, 12),
+    // A bridge between two towers, high above a hall.
+    part(50, 40, 12, 12, 0, 60), part(80, 40, 12, 12, 0, 60), part(65, 40, 19, 5, 30, 34), part(65, 40, 17, 12, 0, 8),
+    // A top floor that only touches the lift shaft in its middle.
+    part(-60, 50, 20, 20, 0, 28), part(-60, 50, 5, 5, 0, 40), part(-60, 50, 14, 14, 33, 37),
+  ];
+  const buildings = placeBuildings(DEFAULT_WORLD, { width: 192, height: 192, footprints }, () => 10, 192);
+  assert.deepEqual(buildings.map((b) => b.base ?? 0), [0, 25, 25, 0, 0, 0, 4, 0, 0, 30, 0, 0, 0, 28]);
+  buildings.forEach((b, i) => near((b.base ?? 0) + b.h, footprints[i].h, 1e-9, 'top'));
+});
+
 test('a lake split into ways fills completely, keeps its island, and streets never dam it', () => {
   const { cells } = analyzeTown();
   const at = (x, z) => cells[Math.floor((z / 900 + 0.5) * 192) * 192 + Math.floor((x / 900 + 0.5) * 192)];
@@ -196,8 +224,138 @@ test('a real place builds to scale on its own terrain', () => {
   assert.equal(generateWorld(structuredClone(world)), gen, 'equal input reuses the cached world');
 });
 
+test('buildings stand on the ground: no floating foundations, no lots in the water, level shop fronts', () => {
+  const gen = generateWorld(townWorld());
+  let [doors, level] = [0, 0];
+  for (const b of gen.buildings) {
+    if (b.base) continue;
+    const walls = outlineOf(b);
+    for (const { x, z } of along(walls, 3, true)) {
+      const ground = gen.heightAt(x, z);
+      assert.ok(ground > b.footing - 0.02, `the ground falls away under a wall at ${x}, ${z}`);
+    }
+    // The canal of this town runs through some lots; their houses stay, above the water.
+    assert.ok(b.y > gen.waterAt(b.x, b.z) + 0.5);
+    if (b.front === undefined) continue;
+    assert.ok(b.fronts.includes(b.front));
+    assert.ok(b.shopfronts.every((wall) => b.fronts.includes(wall)));
+    const [[ax, az], [bx, bz]] = [walls[b.front], walls[(b.front + 1) % walls.length]];
+    const len = Math.hypot(bx - ax, bz - az);
+    const before = gen.heightAt((ax + bx) / 2 + ((az - bz) / len) * 1.5, (az + bz) / 2 + ((bx - ax) / len) * 1.5);
+    doors++;
+    if (Math.abs(before - b.y) < 0.5) level++;
+  }
+  assert.ok(doors > 200 && level / doors > 0.9, `${level} of ${doors} doors are level with the ground`);
+});
+
+test('streets by the water stand on quays: level paving to the edge, then straight down', () => {
+  const gen = generateWorld(townWorld());
+  assert.ok(gen.quays.length > 1);
+  let checked = 0;
+  for (const { pts } of gen.quays)
+    for (let i = 1; i + 1 < pts.length; i++) {
+      const [a, p, b] = [pts[i - 1], pts[i], pts[i + 1]];
+      if (a.open || p.open || b.open) continue; // a street runs out over the wall
+      const len = Math.hypot(b.x - a.x, b.z - a.z);
+      const [nx, nz] = [(a.z - b.z) / len, (b.x - a.x) / len];
+      assert.ok(p.y > p.level + 0.7, 'the wall stands out of the water');
+      const [land, bed] = [1, -1].map((side) => gen.heightAt(p.x + nx * side, p.z + nz * side));
+      if (Math.abs(land - p.y) < 0.6 && bed < p.level - 0.5) checked++;
+      else checked -= 9;
+    }
+  assert.ok(checked > 50, `${checked}`);
+});
+
+test('bridges clear the water and leave it open below, and bends of streets meet without steps', () => {
+  const gen = generateWorld(townWorld());
+  const surface = roadSurface(gen, true);
+  let spans = 0;
+  surface.profiles.forEach((road, i) => {
+    if (gen.roadPolylines[i].deck !== undefined) return;
+    for (let k = 0; k < road.n; k++) {
+      const level = gen.waterAt(road.x[k], road.z[k]);
+      if (level === DRY || road.ground[k] > level - 0.5) continue;
+      spans++;
+      assert.ok(road.y[k] > level + 0.5, 'the deck stands clear of the water');
+    }
+  });
+  assert.ok(spans > 10, `${spans} samples over water`);
+  gen.junctions.forEach((a, i) =>
+    gen.junctions.slice(i + 1).forEach((b, j) => {
+      if (Math.hypot(a.x - b.x, a.z - b.z) > 40) return;
+      for (const [x, z] of [...a.ring, ...b.ring])
+        if (insideRings(x, z, [a.ring]) && insideRings(x, z, [b.ring]))
+          near(surface.junctionAt(i, x, z), surface.junctionAt(i + 1 + j, x, z), 0.05, 'floors');
+    }),
+  );
+});
+
+test('mapped trees keep off the lanes, and the sea goes on past the edge of the map', () => {
+  const gen = generateWorld(townWorld({ coast: true }));
+  const lanes = gen.roadPolylines.filter((road) => !road.foot && road.deck === undefined);
+  const spots = lanes.flatMap((road) => along(road.pts, 1).map((p) => ({ ...p, half: road.width / 2 })));
+  assert.ok(gen.trees.length > 50);
+  for (const tree of gen.trees)
+    for (const { x, z, half } of spots)
+      assert.ok(Math.hypot(tree.x - x, tree.z - z) > half - 0.6, `a tree in the road at ${tree.x}, ${tree.z}`);
+  // The hill in this town's elevation data runs on into the sea, which is level all the same.
+  for (const [x, z] of [[-300, -445], [400, -445], [0, -700], [300, -1400]]) {
+    near(gen.waterAt(x, z), gen.waterAt(0, -440), 0.01, 'one sea');
+    const ground = Math.abs(z) < 450 ? gen.heightAt(x, z) : gen.apronAt(x, z);
+    assert.ok(ground < gen.waterAt(x, z), `dry sea bed at ${x}, ${z}`);
+  }
+  assert.ok(gen.apronAt(0, 700) > gen.waterAt(0, -440), 'land in the south');
+});
+
+test('a mapped beach is sand down to the water, with nothing planted on it', () => {
+  const gen = generateWorld(townWorld({ coast: true }));
+  const { heights, res, sand, size } = gen;
+  const at = (x, z) => Math.round((z / size + 0.5) * (res - 1)) * res + Math.round((x / size + 0.5) * (res - 1));
+  assert.ok(sand[at(-9, -300)] > 0.99, 'the middle of the beach');
+  assert.equal(sand[at(-60, 40)], 0, 'the town');
+  // Going north from there, the sand reaches the waterline.
+  let z = -300;
+  while (heights[at(-9, z)] > gen.waterAt(-9, z)) z--;
+  assert.ok(z < -304 && sand[at(-9, z + 3)] > 0.8, `${z}: ${sand[at(-9, z + 3)]}`);
+  const mapped = new Set(gen.trees.filter((t) => sand[at(t.x, t.z)] > 0.9));
+  assert.ok(mapped.size < 12, `${mapped.size} trees on the beach`);
+});
+
+test('false elevation at the shore is put right: the sea is level and beaches slope into it', () => {
+  // 81 posts, 10 m apart: a slope from 24 m down to a shore at x = 400 m, water east of it.
+  const n = 81;
+  const sea = Array.from({ length: 192 * 192 }, (_, i) => i % 192 > 95);
+  const map = sea.map((wet) => (wet ? 1 : 0));
+  const grid = (at) => ({
+    width: n,
+    height: n,
+    source: 'terrain-tiles',
+    values: Array.from({ length: n * n }, (_, i) => at((i % n) * 10)),
+  });
+  const profile = (measured) => {
+    const { values } = groundFrom(grid(measured), [], map, sea, 800);
+    return values.slice(40 * n, 41 * n);
+  };
+  const land = (x) => (400 - x) * 0.06;
+  // The sea bed instead of the surface, a dip at the beach, and hills that run on into the water.
+  const bed = profile((x) => (x < 400 ? land(x) : -(x - 400) * 0.05));
+  const dip = profile((x) => (x >= 380 && x < 400 ? -70 : Math.max(0, land(x))));
+  const hills = profile((x) => (x < 370 ? land(x) : x < 390 ? -500 : 29 - x / 100));
+  for (const [name, shore] of Object.entries({ bed, dip, hills })) {
+    for (let i = 42; i < n; i++) assert.equal(shore[i], 0, `${name}: water at ${i * 10} m`);
+    for (let i = 1; i < 41; i++) {
+      assert.ok(shore[i] >= 0 && shore[i] <= shore[i - 1] + 0.05, `${name}: ${shore[i]} m at ${i * 10} m`);
+      near(shore[i], Math.max(0, land(i * 10)), 2, name);
+    }
+  }
+  // The Caspian Sea lies at -28 m, and its data says so.
+  near(profile((x) => (x < 400 ? land(x) - 28 : -28))[60], -28, 0.05);
+  // Without a sea nothing changes: polders and canyons stay as deep as they are.
+  const inland = groundFrom(grid((x) => -30 - x / 40), [], map.map(() => 0), sea.map(() => false), 800);
+  near(inland.values[40 * n + 40], -40, 0.2);
+});
+
 test('pavement stays on the ground: streets never sink into terrain or hover over it', () => {
-  const { roadSurface } = load('@/lib/worldgen/road-profile');
   for (const world of [townWorld(), { ...structuredClone(DEFAULT_WORLD), seed: 99 }]) {
     const gen = generateWorld(world);
     const surface = roadSurface(gen, true);

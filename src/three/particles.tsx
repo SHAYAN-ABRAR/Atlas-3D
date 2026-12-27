@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { mulberry32 } from '@/lib/rng';
 import type { GeneratedWorld, ParticleMode } from '@/types/world';
 import { createLightPool } from './roads';
+import { UNREFLECTED } from './shaders';
 
 /** Weather fills a box around the camera; whatever leaves on one side returns on the other. */
 const AREA = 300;
@@ -59,7 +60,12 @@ function Rain() {
   });
 
   return (
-    <lineSegments geometry={geometry} frustumCulled={false} userData={{ helper: true }}>
+    <lineSegments
+      geometry={geometry}
+      layers={UNREFLECTED}
+      frustumCulled={false}
+      userData={{ helper: true }}
+    >
       <lineBasicMaterial color="#aebfce" transparent opacity={0.3} depthWrite={false} />
     </lineSegments>
   );
@@ -131,7 +137,12 @@ function DriftingPoints({
   });
 
   return (
-    <points geometry={geometry} frustumCulled={false} userData={{ helper: true }}>
+    <points
+      geometry={geometry}
+      layers={UNREFLECTED}
+      frustumCulled={false}
+      userData={{ helper: true }}
+    >
       <pointsMaterial
         color={config.color}
         alphaMap={dot}
@@ -141,7 +152,13 @@ function DriftingPoints({
         opacity={config.opacity}
         depthWrite={false}
         toneMapped={false}
-        blending={config.additive ? THREE.AdditiveBlending : THREE.NormalBlending}
+        // Light added to the picture must not add the haze in front of it as well.
+        fog={!config.additive}
+        // Adds light but leaves alpha alone, which says how much of a pixel is lamp.
+        blending={config.additive ? THREE.CustomBlending : THREE.NormalBlending}
+        blendDst={THREE.OneFactor}
+        blendSrcAlpha={THREE.ZeroFactor}
+        blendDstAlpha={THREE.OneFactor}
       />
     </points>
   );

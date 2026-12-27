@@ -118,19 +118,80 @@ export interface RoadPath {
   foot?: boolean;
 }
 
-/** A real building outline in grid coordinates. */
+/** What a wall looks like: each has its own procedural facade. */
+export type FacadeKind =
+  | 'curtain' // glass tower
+  | 'ribbon' // office floors with continuous window bands
+  | 'punched' // plaster walls with single windows
+  | 'brick'
+  | 'factory' // brick piers with tall steel windows
+  | 'halftimber'
+  | 'stone' // ashlar with narrow openings
+  | 'boards' // painted timber cladding
+  | 'screens' // timber posts with paper screens
+  | 'panel' // dark metal cladding
+  | 'classic' // stucco or limestone, tall windows with surrounds and iron rails
+  | 'concrete' // exposed frame with rendered infill and sliding windows
+  | 'warehouse' // ribbed sheet metal, daylight strips up high
+  | 'shops'; // ground floors: glass fronts under a fascia
+
+export type BuildingUse =
+  | 'house'
+  | 'flats'
+  | 'office'
+  | 'shop'
+  | 'industry'
+  | 'civic'
+  | 'worship'
+  | 'shed';
+export type WallMaterial =
+  | 'brick'
+  | 'concrete'
+  | 'glass'
+  | 'metal'
+  | 'plaster'
+  | 'stone'
+  | 'timber' // a frame that shows, with plaster between the beams
+  | 'wood';
+export type RoofShape =
+  | 'flat'
+  | 'gabled'
+  | 'hipped'
+  | 'mansard'
+  | 'pyramidal'
+  | 'dome'
+  | 'onion'
+  | 'sawtooth';
+
+/**
+ * A real building outline in grid coordinates. Everything but the ring is only
+ * there when the map records it.
+ */
 export interface Footprint {
   /** Outer ring as x0, z0, x1, z1… without a closing point. */
   ring: number[];
   holes?: number[][];
-  /** Roof height in metres when the map records it. */
+  /** Height of the whole building in metres. */
   h?: number;
+  /** Storeys below the eaves. */
+  levels?: number;
   /** Height of the underside, for parts that start above the ground. */
   base?: number;
-  roof?: 'flat' | 'pyramid';
+  /** The same number on all parts of one building, which look alike. */
+  of?: number;
+  use?: BuildingUse;
+  wall?: WallMaterial;
+  color?: string;
+  /** Projects saved by older versions say 'pyramid' for anything that is not flat. */
+  roof?: RoofShape | 'pyramid';
+  roofColor?: string;
+  /** Height of the roof alone, in metres. */
+  rise?: number;
+  /** Year it was built. */
+  year?: number;
 }
 
-/** Classified cells from an uploaded map. Values: 0 terrain, 1 water, 2 vegetation, 3 road, 4 building. */
+/** Classified cells from an uploaded map. Values: 0 terrain, 1 water, 2 vegetation, 3 road, 4 building, 5 sand. */
 export interface MapAnalysis {
   width: number;
   height: number;
@@ -197,8 +258,10 @@ export interface RoadPolyline {
   /** Travel lanes over the whole carriageway. Derived from width when absent. */
   lanes?: number;
   oneway?: boolean;
-  /** Flyover deck height above the ground. */
+  /** Set on a bridge that streets or paths pass under: how far it rises above the line between its ends. */
   deck?: number;
+  /** Where the street itself passes under a bridge: [x, z, highest level that leaves room]. */
+  dips?: [number, number, number][];
   foot?: boolean;
   /** Sidewalk width on each side. The world's sidewalk setting decides when absent. */
   walk?: number;
@@ -215,6 +278,26 @@ export interface RoadJunction {
   ring: [number, number][];
   /** Ribbons that meet here and which end of each one does. */
   arms?: { ribbon: number; head: boolean }[];
+}
+
+/** How one real building looks: what its map tags say, and what is usual in its region. */
+export interface BuildingLook {
+  facade: FacadeKind;
+  wall: string;
+  roof: string;
+  shape: RoofShape;
+  /** Height of the roof above the walls, in metres. */
+  rise: number;
+  /** Height of one storey, in metres. */
+  storey: number;
+  /** Roof of sheet metal instead of tiles. */
+  sheet?: boolean;
+  /** Shop fronts along the ground floor. */
+  shops?: boolean;
+  balconies?: boolean;
+  chimney?: boolean;
+  /** Water tanks on the roof. */
+  tanks?: boolean;
 }
 
 export interface BuildingInstance {
@@ -236,6 +319,13 @@ export interface BuildingInstance {
   holes?: [number, number][][];
   /** Height of the underside above `y`, for parts that start above the ground. */
   base?: number;
+  /** Set for real buildings, unless another architecture was chosen for the place. */
+  look?: BuildingLook;
+  /** Which wall faces the street: an index into `ring`, or into the sides +z, +x, -z, -x. */
+  front?: number;
+  /** Every wall along a street, and those with the pavement level with the floor, where shops can be. */
+  fronts?: number[];
+  shopfronts?: number[];
 }
 
 export interface TreeInstance {
@@ -243,7 +333,7 @@ export interface TreeInstance {
   z: number;
   y: number;
   scale: number;
-  /** 0 = conifer, 1 = broadleaf. */
+  /** 0 = conifer, or palm where those grow; 1 = broadleaf. */
   kind: 0 | 1;
   tint: number;
 }
@@ -258,6 +348,30 @@ export interface WorldStats {
   triangleEstimate: number;
 }
 
+/** A jump in the ground where a wall or quay crosses one edge of the heightfield's grid. */
+export interface GroundCut {
+  /** Where on the edge: 0 at its first sample, 1 at its second. */
+  t: number;
+  high: number;
+  low: number;
+  /** The first sample stands on the high side. */
+  up: boolean;
+}
+
+/** A walled shore, with the land to the right of the line. */
+export interface Quay {
+  pts: {
+    x: number;
+    z: number;
+    /** Top of the wall. */
+    y: number;
+    /** Surface of the water below. */
+    level: number;
+    /** A street crosses the wall here. */
+    open?: boolean;
+  }[];
+}
+
 export interface GeneratedWorld {
   key: string;
   /** World is a square, size x size units, centered on origin. */
@@ -265,6 +379,13 @@ export interface GeneratedWorld {
   /** Heightfield resolution (res x res samples). */
   res: number;
   heights: Float32Array;
+  /** Jumps in the ground by grid edge: sample number × 2, plus 1 for the edge that runs along z. */
+  cuts: Map<number, GroundCut>;
+  quays: Quay[];
+  /** How much of the ground is paved or bare, 0..1 at every sample. Only for real places. */
+  paved?: Float32Array;
+  /** How sandy the ground is, 0..1 at every sample. Only where a map shows a beach. */
+  sand?: Float32Array;
   waterLevel: number;
   roads: RoadSegment[];
   roadPolylines: RoadPolyline[];
